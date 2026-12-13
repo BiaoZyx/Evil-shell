@@ -9374,6 +9374,63 @@ static int run_select(COMMAND_T * command) {
         return status;
 }
 
+static int coproc_fds[2] = {-1, -1};
+
+static void coproc_set_array(const char *name, int read_fd, int write_fd) {
+        (void)shellvar_make_array(name, false);
+        shellvar_array_clear(name);
+        char buffer[32];
+        snprintf(buffer, sizeof(buffer), "%d", read_fd);
+        (void)shellvar_array_set(name, "0", buffer);
+        snprintf(buffer, sizeof(buffer), "%d", write_fd);
+        (void)shellvar_array_set(name, "1", buffer);
+}
+
+static int run_coproc(COMMAND_T *command) {
+        struct coproc_cmd *cop = command->body.coproc;
+        int in_fds[2];
+        int out_fds[2];
+
+        if (cop == NULL || cop->body == NULL)
+                return 1;
+        const char *name = cop->name == NULL ? "COPROC" : cop->name;
+        if (pipe(in_fds) == -1 || pipe(out_fds) == -1) {
+                shell_error("coproc: pipe: %s", strerror(errno));
+                return 1;
+        }
+        if (coproc_fds[0] >= 0) close(coproc_fds[0]);
+        if (coproc_fds[1] >= 0) close(coproc_fds[1]);
+
+        fflush(NULL);
+        pid_t pid = fork();
+        if (pid == -1) {
+                close(in_fds[0]); close(in_fds[1]);
+                close(out_fds[0]); close(out_fds[1]);
+                return 1;
+        }
+        if (pid == 0) {
+                job_handoff_suppressed = true;
+                if (dup2(in_fds[0], STDIN_FILENO) == -1) _exit(1);
+                if (dup2(out_fds[1], STDOUT_FILENO) == -1) _exit(1);
+                if (in_fds[0] > 2) close(in_fds[0]);
+                if (in_fds[1] > 2) close(in_fds[1]);
+                if (out_fds[0] > 2) close(out_fds[0]);
+                if (out_fds[1] > 2) close(out_fds[1]);
+                int status = evil_operate(cop->body);
+                fflush(NULL);
+                _exit(status);
+        }
+        close(in_fds[0]);
+        close(out_fds[1]);
+        coproc_fds[0] = out_fds[0];
+        coproc_fds[1] = in_fds[1];
+        coproc_set_array(name, coproc_fds[0], coproc_fds[1]);
+        char pid_text[32];
+        snprintf(pid_text, sizeof(pid_text), "%ld", (long)pid);
+        shell_setenv("COPROC_PID", pid_text, 1);
+        return 0;
+}
+
 static int run_dispatch(COMMAND_T * command, bool * errexit_exempt) {
         if (command == NULL) return 0;
 
@@ -9567,8 +9624,7 @@ static int run_dispatch(COMMAND_T * command, bool * errexit_exempt) {
         case CMD_SELECT:
                 return run_select(command);
         case CMD_COPROC:
-                shell_error("COPROC commands are not supported");
-                return 2;
+                return run_coproc(command);
         }
         return 1;
 }

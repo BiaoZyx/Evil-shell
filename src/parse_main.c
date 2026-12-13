@@ -1819,15 +1819,26 @@ static COMMAND_T * nullable parse_coproc(INPUT * nonnull in,
                                          TOKEN_T * nonnull ctx,
                                          size_t * nonnull h,
                                          STAREA_T * nonnull s) {
-        lex1(in, ctx, h, CHKKWD, s);
         struct coproc_cmd * cp = stalloc(s, sizeof(struct coproc_cmd));
         memset(cp, 0, sizeof(struct coproc_cmd));
         TOKEN_T * t = lex1(in, ctx, h, CHKKWD, s);
         if (t->type == TOK_WORD) {
-                cp->name = strndup(t->start, (size_t)(t->end - t->start));
-        } else
+                TOKEN_T * u = lex1(in, ctx, h, CHKKWD, s);
+                bool compound = u->type == TOK_IF || u->type == TOK_WHILE
+                             || u->type == TOK_UNTIL || u->type == TOK_FOR
+                             || u->type == TOK_CASE || u->type == TOK_SELECT
+                             || u->type == TOK_LPAREN || token_is(u, "{");
+                if (compound) {
+                        cp->name = strndup(t->start, (size_t)(t->end - t->start));
+                        unlex(in, ctx, h, u->start);
+                } else {
+                        unlex(in, ctx, h, u->start);
+                        unlex(in, ctx, h, t->start);
+                }
+        } else {
                 unlex(in, ctx, h, t->start);
-        cp->body       = parse_shell_command(in, ctx, h, s);
+        }
+        cp->body       = parse_command(in, ctx, h, s);
         COMMAND_T * c  = cmd_new(CMD_COPROC, s);
         c->body.coproc = cp;
         return c;
