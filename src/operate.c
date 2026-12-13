@@ -46,6 +46,7 @@ static char *find_in_path(const char *name);
 typedef struct shell_job SHELL_JOB_T;
 static SHELL_JOB_T *job_by_spec(const char *spec);
 static void job_add_state(pid_t pid, const char *command, bool stopped);
+static void set_pipestatus(const int *statuses, size_t count);
 
 static int shell_setenv(const char *name, const char *value, int overwrite) {
         (void)overwrite;
@@ -384,6 +385,56 @@ static bool is_assignment(const char *word) {
         return parse_assignment_text(word, &parts);
 }
 
+static struct timespec shell_start_time;
+static bool shell_start_valid;
+static long long seconds_offset;
+static unsigned long random_state;
+static bool random_seeded;
+
+static void ensure_shell_start(void) {
+        if (!shell_start_valid) {
+                clock_gettime(CLOCK_MONOTONIC, &shell_start_time);
+                shell_start_valid = true;
+        }
+}
+
+static long long shell_elapsed_seconds(void) {
+        struct timespec now;
+        ensure_shell_start();
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        return (long long)(now.tv_sec - shell_start_time.tv_sec);
+}
+
+static unsigned long next_random(void) {
+        if (!random_seeded) {
+                struct timespec now;
+                clock_gettime(CLOCK_REALTIME, &now);
+                random_state = (unsigned long)now.tv_nsec
+                             ^ ((unsigned long)getpid() << 16)
+                             ^ (unsigned long)now.tv_sec;
+                if (random_state == 0)
+                        random_state = 1;
+                random_seeded = true;
+        }
+        random_state ^= random_state << 13;
+        random_state ^= random_state >> 7;
+        random_state ^= random_state << 17;
+        return random_state & 0x7fffUL;
+}
+
+static const char *dynamic_var_value(const char *name, char *scratch, size_t cap) {
+        if (strcmp(name, "RANDOM") == 0) {
+                snprintf(scratch, cap, "%lu", next_random());
+                return scratch;
+        }
+        if (strcmp(name, "SECONDS") == 0) {
+                snprintf(scratch, cap, "%lld",
+                         shell_elapsed_seconds() + seconds_offset);
+                return scratch;
+        }
+        return NULL;
+}
+
 static void append_var(BUF *out, const char *name) {
         const char *value = NULL;
 
@@ -447,7 +498,10 @@ static void append_var(BUF *out, const char *name) {
                 if (end != name && *end == '\0' && index > 0 && index <= shell_positional_count)
                         value = shell_positional[index - 1];
         } else {
-                value = shellvar_get(name);
+                char dynamic[64];
+                value = dynamic_var_value(name, dynamic, sizeof(dynamic));
+                if (value == NULL)
+                        value = shellvar_get(name);
         }
 
         if (value == NULL && opt_nounset) {
@@ -518,7 +572,8 @@ static const char *lookup_var(const char *name, char *scratch, size_t cap) {
                         return shell_positional[index - 1];
                 return NULL;
         }
-        return shellvar_get(name);
+        const char *dynamic = dynamic_var_value(name, scratch, cap);
+        return dynamic != NULL ? dynamic : shellvar_get(name);
 }
 
 static bool env_name_valid(const char *name) {
@@ -2750,6 +2805,12 @@ static bool apply_assignment(const char *rendered) {
                 return false;
         char *name = shell_strndup(rendered, parts.name_len);
         bool ok;
+        if (!parts.has_subscript && strcmp(name, "RANDOM") == 0) {
+                random_state = strtoul(parts.value, NULL, 10);
+                random_seeded = true;
+        } else if (!parts.has_subscript && strcmp(name, "SECONDS") == 0) {
+                seconds_offset = strtoll(parts.value, NULL, 10) - shell_elapsed_seconds();
+        }
         if (parts.has_subscript) {
                 char *subscript = shell_strndup(parts.subscript, parts.subscript_len);
                 (void)shellvar_make_array(name, false);
@@ -6516,6 +6577,7 @@ static int run_simple(COMMAND_T *command) {
         while (saved_env_count > 0)
                 env_save_restore(&saved_env[--saved_env_count]);
         argv_free(&rendered);
+        set_pipestatus(&status, 1);
         return status;
 }
 
@@ -6539,6 +6601,18 @@ static void pipeline_flatten(COMMAND_T *command, COMMAND_T **stages, size_t *cou
         stages[(*count)++] = command;
 }
 
+static void set_pipestatus(const int *statuses, size_t count) {
+        (void)shellvar_make_array("PIPESTATUS", false);
+        shellvar_array_clear("PIPESTATUS");
+        for (size_t i = 0; i < count; i++) {
+                char key[32];
+                char value[32];
+                snprintf(key, sizeof(key), "%zu", i);
+                snprintf(value, sizeof(value), "%d", statuses[i]);
+                (void)shellvar_array_set("PIPESTATUS", key, value);
+        }
+}
+
 static int run_pipeline(COMMAND_T *command) {
         COMMAND_T *stages[128];
         size_t count = 0;
@@ -6550,8 +6624,11 @@ static int run_pipeline(COMMAND_T *command) {
         pipeline_flatten(command, stages, &count, sizeof(stages) / sizeof(stages[0]), &merge_stderr);
         if (count == 0)
                 return 0;
-        if (count == 1)
-                return evil_operate(stages[0]);
+        if (count == 1) {
+                int single = evil_operate(stages[0]);
+                set_pipestatus(&single, 1);
+                return single;
+        }
 
         pipes = mem_alloc((count - 1) * sizeof(*pipes));
         pids = mem_alloc(count * sizeof(*pids));
@@ -6607,6 +6684,7 @@ static int run_pipeline(COMMAND_T *command) {
                 terminal_give(pids[0]);
         int pipeline_status = 0;
         bool stopped = false;
+        int stage_statuses[128];
         for (size_t i = 0; i < count; i++) {
                 if (pids[i] <= 0)
                         continue;
@@ -6637,11 +6715,13 @@ static int run_pipeline(COMMAND_T *command) {
                 } else {
                         stage_status = wait_for(pids[i]);
                 }
+                stage_statuses[i] = stage_status;
                 if (stage_status != 0)
                         pipeline_status = stage_status;
                 if (i + 1 == count)
                         status = stage_status;
         }
+        set_pipestatus(stage_statuses, count);
         if (jc) {
                 if (stopped) {
                         BUF description;
