@@ -8169,7 +8169,10 @@ static int run_simple(COMMAND_T * command) {
                                         reapply = true;
                                 }
                         }
-                        expand_word_argv(&word->word, &command_words);
+                        if (assignment_count == 0)
+                                expand_word_argv(&word->word, &rendered);
+                        else
+                                expand_word_argv(&word->word, &command_words);
                 }
         }
         if (reapply) {
