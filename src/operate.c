@@ -3556,7 +3556,10 @@ static int run_external(char ** argv) {
                 traps_reset_in_child();
                 char * path = find_in_path(argv[0]);
                 if (path == NULL) {
-                        shell_error("%s: %s", argv[0], strerror(ENOENT));
+                        if (strchr(argv[0], '/') != NULL)
+                                shell_error("%s: %s", argv[0], strerror(ENOENT));
+                        else
+                                shell_error("%s: command not found", argv[0]);
                         _exit(127);
                 }
                 char ** envp = shellvar_env();
@@ -4590,7 +4593,10 @@ static int builtin_exec(size_t argc, char ** argv) {
         }
         char * path = find_in_path(argv[1]);
         if (path == NULL) {
-                shell_error("exec: %s: %s", argv[1], strerror(ENOENT));
+                if (strchr(argv[1], '/') != NULL)
+                        shell_error("exec: %s: %s", argv[1], strerror(ENOENT));
+                else
+                        shell_error("exec: %s: command not found", argv[1]);
                 return 127;
         }
         char ** envp = shellvar_env();
