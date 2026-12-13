@@ -667,6 +667,15 @@ static WORD_T * nullable parse_word_mode(INPUT * nonnull in,
                                         we->sub_op = V_CASE;
                                         we->data.var_word.name = *wname;
                                         we->data.var_word.words = NULL;
+                                        if (p < interior_end) {
+                                                WORD_LIST_T * node =
+                                                    stalloc(st, sizeof(WORD_LIST_T));
+                                                memset(node, 0, sizeof(*node));
+                                                node->word.elements = we_literal(
+                                                    st, p, (size_t)(interior_end - p));
+                                                we->data.var_word.words = node;
+                                                p = interior_end;
+                                        }
                                         if (all)
                                                 we->flags |= (WE_FLAGS)WE_F_PARAM_LONG;
                                         if (upper)

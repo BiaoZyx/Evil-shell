@@ -1530,22 +1530,91 @@ static char * render_word(const WORD_T * word) {
                                         break;
                                 bool all = (element->flags & (WE_FLAGS)WE_F_PARAM_LONG) != 0;
                                 bool upper = (element->flags & (WE_FLAGS)WE_F_CASE_UPPER) != 0;
+                                char * pat = NULL;
+                                if (element->data.var_word.words != NULL) {
+                                        char * raw = render_word_list(
+                                            element->data.var_word.words);
+                                        pat = expand_text(raw);
+                                        free(raw);
+                                }
                                 char * result = shell_strdup(value);
                                 for (size_t i = 0; result[i] != '\0'; i++) {
-                                        if (i == 0 || all)
+                                        bool selected = i == 0 || all;
+                                        if (selected && pat != NULL && pat[0] != '\0') {
+                                                char one[2] = {result[i], '\0'};
+                                                selected = fnmatch(pat, one, 0) == 0;
+                                        }
+                                        if (!all && i > 0)
+                                                selected = false;
+                                        if (selected)
                                                 result[i] = upper ? (char)toupper((unsigned char)result[i])
-                                                                 : (char)tolower((unsigned char)result[i]);
+                                                                  : (char)tolower((unsigned char)result[i]);
                                 }
                                 buf_append(&out, result);
+                                free(pat);
                                 free(result);
                                 break;
                         }
                         case V_TRANSFORM: {
                                 char * operand = render_word_list(element->data.var_word.words);
                                 char letter = operand == NULL || operand[0] == '\0' ? 'Q' : operand[0];
-                                char * result = letter == 'Q'
-                                                    ? shell_quote_string(value == NULL ? "" : value)
-                                                    : shell_strdup(value == NULL ? "" : value);
+                                const char * text = value == NULL ? "" : value;
+                                char * result = NULL;
+                                switch (letter) {
+                                case 'Q':
+                                        result = shell_quote_string(text);
+                                        break;
+                                case 'U':
+                                case 'u':
+                                case 'L': {
+                                        result = shell_strdup(text);
+                                        for (size_t i = 0; result[i] != '\0'; i++) {
+                                                if (letter == 'L')
+                                                        result[i] = (char)tolower((unsigned char)result[i]);
+                                                else if (i == 0 || letter == 'U')
+                                                        result[i] = (char)toupper((unsigned char)result[i]);
+                                        }
+                                        break;
+                                }
+                                case 'P':
+                                        result = evil_expand_prompt(text);
+                                        break;
+                                case 'A': {
+                                        BUF decl;
+                                        buf_init(&decl);
+                                        buf_append(&decl, "declare -");
+                                        if (shellvar_is_exported(name)) buf_putc(&decl, 'x');
+                                        if (shellvar_is_readonly(name)) buf_putc(&decl, 'r');
+                                        if (shellvar_is_array(name))
+                                                buf_putc(&decl, shellvar_is_assoc(name) ? 'A' : 'a');
+                                        buf_putc(&decl, ' ');
+                                        buf_append(&decl, name);
+                                        if (value != NULL) {
+                                                buf_append(&decl, "=\"");
+                                                for (const char * q = text; *q; q++) {
+                                                        if (*q == '"' || *q == '\\' || *q == '$' || *q == '`')
+                                                                buf_putc(&decl, '\\');
+                                                        buf_putc(&decl, *q);
+                                                }
+                                                buf_putc(&decl, '"');
+                                        }
+                                        result = buf_steal(&decl);
+                                        break;
+                                }
+                                case 'a': {
+                                        BUF attrs;
+                                        buf_init(&attrs);
+                                        if (shellvar_is_array(name))
+                                                buf_putc(&attrs, shellvar_is_assoc(name) ? 'A' : 'a');
+                                        if (shellvar_is_exported(name)) buf_putc(&attrs, 'x');
+                                        if (shellvar_is_readonly(name)) buf_putc(&attrs, 'r');
+                                        result = buf_steal(&attrs);
+                                        break;
+                                }
+                                default:
+                                        result = shell_strdup(text);
+                                        break;
+                                }
                                 buf_append(&out, result);
                                 free(result);
                                 free(operand);
@@ -4421,6 +4490,31 @@ static int builtin_printf(size_t argc, char ** argv) {
                         if (*p == '%') {
                                 putchar('%');
                                 p++;
+                                continue;
+                        }
+                        if (*p == '(') {
+                                p++;
+                                const char *fmt_start = p;
+                                while (*p != '\0' && *p != ')') p++;
+                                char *fmt = shell_strndup(fmt_start, (size_t)(p - fmt_start));
+                                if (*p == ')') p++;
+                                if (*p == 'T') {
+                                        p++;
+                                        const char *argument = argi < argc ? argv[argi++] : NULL;
+                                        time_t when = time(NULL);
+                                        if (argument != NULL && argument[0] != '\0')
+                                                when = (time_t)strtoll(argument, NULL, 10);
+                                        struct tm local;
+                                        char buffer[512];
+                                        localtime_r(&when, &local);
+                                        if (strftime(buffer, sizeof(buffer), fmt, &local) > 0)
+                                                fputs(buffer, stdout);
+                                        free(fmt);
+                                        conversions++;
+                                        continue;
+                                }
+                                free(fmt);
+                                status = 1;
                                 continue;
                         }
                         char spec[64];
