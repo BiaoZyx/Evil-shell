@@ -2619,6 +2619,102 @@ static void brace_expand_fields(FIELDS * fields) {
         *fields = out;
 }
 
+static void path_join(ARGV *list, const char *prefix, const char *name) {
+        BUF path;
+        buf_init(&path);
+        buf_append(&path, prefix);
+        if (path.len > 0 && path.data[path.len - 1] != '/')
+                buf_putc(&path, '/');
+        buf_append(&path, name);
+        argv_push(list, buf_steal(&path));
+}
+
+static int casefold_compare(const void *left, const void *right) {
+        return strcmp(*(char *const *)left, *(char *const *)right);
+}
+
+/* Case-insensitive glob walk (used when nocaseglob is set). */
+static void glob_casefold(const char *pattern, ARGV *out) {
+        ARGV current = {0};
+        bool absolute = pattern[0] == '/';
+        bool trailing_slash =
+            pattern[0] != '\0' && pattern[strlen(pattern) - 1] == '/';
+
+        if (absolute)
+                argv_push(&current, shell_strdup("/"));
+        else
+                argv_push(&current, shell_strdup(""));
+
+        const char *p = pattern;
+        while (*p == '/')
+                p++;
+        while (*p != '\0') {
+                const char *end = p;
+                while (*end != '\0' && *end != '/')
+                        end++;
+                size_t part_len = (size_t)(end - p);
+                if (part_len > 0) {
+                        char *part = shell_strndup(p, part_len);
+                        ARGV next = {0};
+                        bool has_meta = strpbrk(part, "*?[") != NULL;
+                        for (size_t i = 0; i < current.len; i++) {
+                                const char *prefix = current.items[i];
+                                if (!has_meta) {
+                                        path_join(&next, prefix, part);
+                                } else {
+                                        DIR *dir = opendir(prefix[0] == '\0' ? "." : prefix);
+                                        if (dir == NULL)
+                                                continue;
+                                        struct dirent *entry;
+                                        while ((entry = readdir(dir)) != NULL) {
+                                                if (strcmp(entry->d_name, ".") == 0
+                                                    || strcmp(entry->d_name, "..") == 0)
+                                                        continue;
+                                                int flags = 0;
+#ifdef FNM_CASEFOLD
+                                                flags |= FNM_CASEFOLD;
+#endif
+#ifdef FNM_PERIOD
+                                                if (!shop_dotglob)
+                                                        flags |= FNM_PERIOD;
+#endif
+                                                if (fnmatch(part, entry->d_name, flags) == 0)
+                                                        path_join(&next, prefix, entry->d_name);
+                                        }
+                                        closedir(dir);
+                                }
+                        }
+                        argv_free(&current);
+                        current = next;
+                        free(part);
+                }
+                p = end;
+                while (*p == '/')
+                        p++;
+        }
+
+        for (size_t i = 0; i < current.len; i++) {
+                const char *path = current.items[i];
+                struct stat info;
+                if (path[0] == '\0' || stat(path, &info) != 0)
+                        continue;
+                if (trailing_slash && !S_ISDIR(info.st_mode))
+                        continue;
+                if (trailing_slash) {
+                        BUF with_slash;
+                        buf_init(&with_slash);
+                        buf_append(&with_slash, path);
+                        buf_putc(&with_slash, '/');
+                        argv_push(out, buf_steal(&with_slash));
+                } else {
+                        argv_push(out, shell_strdup(path));
+                }
+        }
+        argv_free(&current);
+        if (out->len > 1)
+                qsort(out->items, out->len, sizeof(out->items[0]), casefold_compare);
+}
+
 static void expand_word_argv(const WORD_T * word, ARGV * argv) {
         BUF current;
         BUF pattern;
@@ -3035,6 +3131,34 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                                        ? owned_pattern
                                        : fields.values[i];
                 if (!opt_noglob && pat != NULL && pattern_has_meta(pat)) {
+                        if (shop_nocaseglob) {
+                                ARGV matched = {0};
+                                glob_casefold(pat, &matched);
+                                if (matched.len > 0) {
+                                        for (size_t j = 0; j < matched.len; j++)
+                                                argv_push(argv, matched.items[j]);
+                                        free(matched.items);
+                                        free(fields.values[i]);
+                                        free(owned_pattern);
+                                        continue;
+                                }
+                                argv_free(&matched);
+                                if (shop_failglob) {
+                                        shell_error("%s: no match", pat);
+                                        expansion_failed = true;
+                                        free(fields.values[i]);
+                                        free(owned_pattern);
+                                        continue;
+                                }
+                                if (shop_nullglob) {
+                                        free(fields.values[i]);
+                                        free(owned_pattern);
+                                        continue;
+                                }
+                                argv_push(argv, fields.values[i]);
+                                free(owned_pattern);
+                                continue;
+                        }
                         glob_t matches;
                         int glob_flags = shop_dotglob ? GLOB_PERIOD : 0;
                         memset(&matches, 0, sizeof(matches));
