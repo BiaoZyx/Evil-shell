@@ -1617,6 +1617,14 @@ static char * render_word(const WORD_T * word) {
                                 case 'P':
                                         result = evil_expand_prompt(text);
                                         break;
+                                case 'E': {
+                                        BUF decoded;
+                                        bool stop = false;
+                                        buf_init(&decoded);
+                                        append_escaped(&decoded, text, &stop);
+                                        result = buf_steal(&decoded);
+                                        break;
+                                }
                                 case 'A': {
                                         BUF decl;
                                         buf_init(&decl);
@@ -6093,14 +6101,50 @@ static void describe_command(COMMAND_T * command, BUF * out) {
 static int builtin_jobs(size_t argc, char ** argv) {
         bool show_pid = false;
         bool pid_only = false;
+        bool execute  = false;
+        size_t first  = argc;
 
         for (size_t i = 1; i < argc; i++) {
                 if (strcmp(argv[i], "-l") == 0)
                         show_pid = true;
                 else if (strcmp(argv[i], "-p") == 0)
                         pid_only = true;
+                else if (strcmp(argv[i], "-x") == 0) {
+                        execute = true;
+                        first   = i + 1;
+                        break;
+                }
         }
         job_reap();
+        if (execute) {
+                if (first >= argc)
+                        return 0;
+                ARGV command = {0};
+                for (size_t i = first; i < argc; i++) {
+                        if (argv[i][0] == '%') {
+                                SHELL_JOB_T *job = job_by_spec(argv[i]);
+                                if (job == NULL) {
+                                        shell_error("jobs: %s: no such job", argv[i]);
+                                        argv_free(&command);
+                                        return 1;
+                                }
+                                char pid_text[32];
+                                snprintf(pid_text, sizeof(pid_text), "%ld", (long)job->pid);
+                                argv_push(&command, shell_strdup(pid_text));
+                        } else {
+                                argv_push(&command, shell_strdup(argv[i]));
+                        }
+                }
+                int status = 0;
+                if (command.len > 0) {
+                        if (builtin_name(command.items[0]))
+                                status = run_builtin(command.items, command.len);
+                        else
+                                status = run_external(command.items);
+                }
+                argv_free(&command);
+                return status;
+        }
         int newest   = -1;
         int previous = -1;
         for (SHELL_JOB_T * job = shell_jobs; job != NULL; job = job->next) {
