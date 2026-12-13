@@ -62,4 +62,39 @@ nodiscard SUCCESS_T hash_rm_hashed(HASHTAB_T * nonnull table,
                                    const char * nonnull key,
                                    size_t keylen);
 
+/* Compatibility API used by the process table and variable scopes. */
+nodiscard HASHTAB_T * nonnull hash_create(size_t bucket_num);
+void hash_destroy(HASHTAB_T * nullable table,
+                  void (*nullable value_destroy)(void * nullable value));
+
+nodiscard void * nullable hash_get(HASHTAB_T * nonnull table,
+                                   const void * nonnull key,
+                                   size_t keylen);
+nodiscard void * nullable hash_get_with_hash(HASHTAB_T * nonnull table,
+                                             const void * nonnull key,
+                                             size_t keylen,
+                                             uint64_t hash);
+
+HASH_ENTRY_T * nonnull hash_set(HASHTAB_T * nonnull table,
+                                const void * nonnull key,
+                                size_t keylen,
+                                void * nullable value);
+HASH_ENTRY_T * nonnull hash_set_with_hash(HASHTAB_T * nonnull table,
+                                          const void * nonnull key,
+                                          size_t keylen,
+                                          uint64_t hash,
+                                          void * nullable value);
+
+bool hash_delete(HASHTAB_T * nonnull table,
+                 const void * nonnull key,
+                 size_t keylen,
+                 void (*nullable value_destroy)(void * nullable value));
+bool hash_delete_with_hash(HASHTAB_T * nonnull table,
+                           const void * nonnull key,
+                           size_t keylen,
+                           uint64_t hash,
+                           void (*nullable value_destroy)(void * nullable value));
+
+nodiscard HASH_ENTRY_T * nullable hash_next(HASH_ENTRY_T * nonnull entry);
+
 #endif /* SH_HASH_H */

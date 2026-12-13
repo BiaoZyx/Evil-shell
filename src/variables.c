@@ -1,8 +1,8 @@
 /* vim: set ts=8 sw=8 nu rnu sts=8 et: */
-#include "include/evilgeneral.h"
+#include "evilgeneral.h"
 
 #include "hash.h"
-#include "libs/memm.h"
+#include "memm.h"
 
 #include "variables.h"
 
@@ -115,7 +115,7 @@ static VAR_ARRAY_T * nonnull s_array_clone(const VAR_ARRAY_T * nonnull src) {
                 dst_value = var_value_clone(src_value);
                 if (var_value_is_err(dst_value))
                         s_var_abort("array clone failed");
-                hash_set(dst->values, entry->key, entry->key_len, dst_value);
+                hash_set(dst->values, entry->key, entry->keylen, dst_value);
         }
         return dst;
 }
@@ -882,7 +882,7 @@ nodiscard VAR_VALUE_T * nullable var_array_keys(VAR_T * nonnull var) {
                 if (written < 0 || (size_t)written >= sizeof(key_index))
                         s_var_abort("array key index overflow");
                 key_value = xmalloc(sizeof(*key_value));
-                if (var_value_init_string_len(key_value, (const char *)entry->key, entry->key_len)
+                if (var_value_init_string_len(key_value, (const char *)entry->key, entry->keylen)
                     != SUCCESS)
                         s_var_abort("array key clone failed");
                 hash_set(keys->as.array->values, key_index, (size_t)written, key_value);
@@ -906,6 +906,6 @@ SUCCESS_T var_array_length(VAR_T * nonnull var, size_t * nonnull out) {
                 return FAIL;
         if (array->call && array->call_ops != NULL && array->call_ops->length != NULL)
                 return array->call_ops->length(var, out);
-        *out = array->values->size;
+        *out = array->values->entry_num;
         return SUCCESS;
 }

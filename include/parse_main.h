@@ -2,8 +2,8 @@
 #ifndef SH_PARSE_MAIN_H
 #define SH_PARSE_MAIN_H
 
-#include "include/evilgeneral.h"
-#include "libs/memm.h"
+#include "evilgeneral.h"
+#include "memm.h"
 #include "operation.h"
 
 /* ── 输入游标 ── */
@@ -100,5 +100,9 @@ TOKEN_T * nonnull lex(INPUT * nonnull in,
 WORD_T * nullable parse_word(INPUT * nonnull in,
                              TOKEN_T * nonnull ctx,
                              STAREA_T * nonnull st);
+
+/* Syntax-error state shared by the recursive-descent parser. */
+bool parse_error_pending(void);
+void parse_error_clear(void);
 
 #endif /* SH_PARSE_MAIN_H */

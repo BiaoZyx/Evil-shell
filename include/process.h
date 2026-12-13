@@ -2,7 +2,7 @@
 #ifndef SH_PROCESS_H
 #define SH_PROCESS_H
 
-#include "include/evilgeneral.h"
+#include "evilgeneral.h"
 
 #include "hash.h"
 

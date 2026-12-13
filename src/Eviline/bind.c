@@ -1,8 +1,8 @@
 /* vim: set ts=8 sw=8 nu rnu sts=8 et: */
-#include "include/evilgeneral.h"
+#include "evilgeneral.h"
 
 #include "bind.h"
-#include "libs/memm.h"
+#include "memm.h"
 // #include <bits/types/struct_timeval.h>
 #include <stdint.h>
 #include <stdio.h>

@@ -2,7 +2,7 @@
 #ifndef SH_EVILINE_TEST_BIND_H
 #define SH_EVILINE_TEST_BIND_H
 
-#include "include/evilgeneral.h"
+#include "evilgeneral.h"
 
 #define FUNCTION 1
 #define NODE 2

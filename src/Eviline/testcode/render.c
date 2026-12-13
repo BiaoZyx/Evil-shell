@@ -2,7 +2,7 @@
 // render.c — loading animation for 3x46 prompt frame
 
 #define _GNU_SOURCE 1
-#include "cursor.h"
+#include "testcode_cursor.h"
 #include <locale.h>
 #include <stdint.h>
 #include <stdio.h>

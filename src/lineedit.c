@@ -1,0 +1,1117 @@
+/* vim: set ts=8 sw=8 nu rnu sts=8 et: */
+/* Minimal interactive line editor: history, completion, autosuggestion, highlighting. */
+#include "evilgeneral.h"
+
+#include "lineedit.h"
+#include "operate.h"
+#include "options.h"
+#include "shellvar.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <termios.h>
+#include <unistd.h>
+
+#define HISTORY_MAX 1000
+#define CANDIDATE_MAX 256
+
+/* ── ANSI colours ── */
+
+#define C_RESET "\x1b[0m"
+#define C_GREY "\x1b[90m"
+#define C_GREEN "\x1b[32m"
+#define C_YELLOW "\x1b[33m"
+#define C_MAGENTA "\x1b[35m"
+#define C_CYAN "\x1b[36m"
+#define C_RED "\x1b[31m"
+
+/* ── history ── */
+
+static char *history[HISTORY_MAX];
+static size_t history_count;
+static bool history_loaded;
+
+static char *history_file_path(void) {
+        const char *file = shellvar_get("HISTFILE");
+        const char *home = shellvar_get("HOME");
+        char *path;
+
+        if (file != NULL && file[0] != '\0')
+                return strdup(file);
+        if (home == NULL)
+                return NULL;
+        size_t len = strlen(home) + strlen("/.evil_history") + 1;
+        path = malloc(len);
+        if (path != NULL)
+                snprintf(path, len, "%s/.evil_history", home);
+        return path;
+}
+
+static void history_load(void) {
+        if (history_loaded)
+                return;
+        history_loaded = true;
+
+        char *path = history_file_path();
+        if (path == NULL)
+                return;
+        FILE *file = fopen(path, "r");
+        free(path);
+        if (file == NULL)
+                return;
+
+        char *line = NULL;
+        size_t cap = 0;
+        ssize_t len;
+        while ((len = getline(&line, &cap, file)) != -1) {
+                if (len > 0 && line[len - 1] == '\n')
+                        line[--len] = '\0';
+                if (len == 0)
+                        continue;
+                if (history_count == HISTORY_MAX) {
+                        free(history[0]);
+                        memmove(history, history + 1, (HISTORY_MAX - 1) * sizeof(history[0]));
+                        history_count--;
+                }
+                history[history_count++] = strdup(line);
+        }
+        free(line);
+        fclose(file);
+}
+
+static void history_add(const char *line) {
+        if (line == NULL || line[0] == '\0' || !option_get(OPT_HISTORY))
+                return;
+        history_load();
+        if (history_count > 0 && strcmp(history[history_count - 1], line) == 0)
+                return;
+        if (history_count == HISTORY_MAX) {
+                free(history[0]);
+                memmove(history, history + 1, (HISTORY_MAX - 1) * sizeof(history[0]));
+                history_count--;
+        }
+        history[history_count++] = strdup(line);
+
+        char *path = history_file_path();
+        if (path == NULL)
+                return;
+        FILE *file = fopen(path, "a");
+        free(path);
+        if (file != NULL) {
+                fprintf(file, "%s\n", line);
+                fclose(file);
+        }
+}
+
+size_t evil_history_count(void) {
+        history_load();
+        return history_count;
+}
+
+const char * nullable evil_history_at(size_t index) {
+        history_load();
+        return index < history_count ? history[index] : NULL;
+}
+
+void evil_history_push(const char * nonnull line) { history_add(line); }
+
+/* ── editable buffer ── */
+
+typedef struct {
+        char *data;
+        size_t len;
+        size_t cap;
+        size_t pos;
+} EDIT;
+
+static void edit_init(EDIT *edit) {
+        edit->cap = 64;
+        edit->data = malloc(edit->cap);
+        if (edit->data == NULL)
+                abort();
+        edit->data[0] = '\0';
+        edit->len = 0;
+        edit->pos = 0;
+}
+
+static void edit_reserve(EDIT *edit, size_t needed) {
+        if (needed + 1 <= edit->cap)
+                return;
+        while (edit->cap < needed + 1)
+                edit->cap *= 2;
+        edit->data = realloc(edit->data, edit->cap);
+        if (edit->data == NULL)
+                abort();
+}
+
+static void edit_insert(EDIT *edit, char ch) {
+        edit_reserve(edit, edit->len + 1);
+        memmove(edit->data + edit->pos + 1, edit->data + edit->pos, edit->len - edit->pos);
+        edit->data[edit->pos++] = ch;
+        edit->len++;
+        edit->data[edit->len] = '\0';
+}
+
+static void edit_insert_text(EDIT *edit, const char *text) {
+        while (*text != '\0')
+                edit_insert(edit, *text++);
+}
+
+static void edit_delete_before(EDIT *edit) {
+        if (edit->pos == 0)
+                return;
+        memmove(edit->data + edit->pos - 1, edit->data + edit->pos, edit->len - edit->pos);
+        edit->pos--;
+        edit->len--;
+        edit->data[edit->len] = '\0';
+}
+
+static void edit_delete_at(EDIT *edit) {
+        if (edit->pos >= edit->len)
+                return;
+        memmove(edit->data + edit->pos, edit->data + edit->pos + 1, edit->len - edit->pos - 1);
+        edit->len--;
+        edit->data[edit->len] = '\0';
+}
+
+static void edit_set(EDIT *edit, const char *text) {
+        size_t len = strlen(text);
+        edit_reserve(edit, len);
+        memcpy(edit->data, text, len + 1);
+        edit->len = len;
+        edit->pos = len;
+}
+
+static void edit_free(EDIT *edit) {
+        free(edit->data);
+        edit->data = NULL;
+        edit->len = edit->cap = edit->pos = 0;
+}
+
+/* ── raw terminal ── */
+
+typedef struct {
+        struct termios saved;
+        bool active;
+} TERM_STATE;
+
+static bool raw_enter(TERM_STATE *state) {
+        if (tcgetattr(STDIN_FILENO, &state->saved) != 0)
+                return false;
+        struct termios raw = state->saved;
+        raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | ISIG | IEXTEN);
+        raw.c_iflag &= ~(tcflag_t)(IXON | ICRNL | BRKINT | INPCK | ISTRIP);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0)
+                return false;
+        state->active = true;
+        return true;
+}
+
+static void raw_leave(TERM_STATE *state) {
+        if (state->active) {
+                tcsetattr(STDIN_FILENO, TCSANOW, &state->saved);
+                state->active = false;
+        }
+}
+
+static int read_byte(void) {
+        unsigned char ch;
+        ssize_t count;
+        do {
+                count = read(STDIN_FILENO, &ch, 1);
+        } while (count == -1 && errno == EINTR);
+        return count == 1 ? ch : -1;
+}
+
+static int read_byte_timeout(int milliseconds) {
+        struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
+        int ready = poll(&pfd, 1, milliseconds);
+        if (ready <= 0)
+                return -1;
+        return read_byte();
+}
+
+/* ── highlighting ── */
+
+static bool word_delimiter(char ch) {
+        return ch == ' ' || ch == '\t' || ch == '\n' || ch == ';' || ch == '&'
+            || ch == '|' || ch == '(' || ch == ')' || ch == '<' || ch == '>';
+}
+
+static void highlight_text(const char *text, size_t len) {
+        size_t i = 0;
+        bool command_position = true;
+
+        while (i < len) {
+                char ch = text[i];
+
+                if (ch == '#' && option_get(OPT_HIGHLIGHT_COMMAND)) {
+                        fputs(C_GREY, stdout);
+                        fwrite(text + i, 1, len - i, stdout);
+                        fputs(C_RESET, stdout);
+                        return;
+                }
+                if (ch == '\'' || ch == '"') {
+                        char quote = ch;
+                        if (option_get(OPT_HIGHLIGHT_STRING))
+                                fputs(C_YELLOW, stdout);
+                        putchar(text[i++]);
+                        while (i < len) {
+                                putchar(text[i]);
+                                if (text[i] == '\\' && quote == '"' && i + 1 < len) {
+                                        i++;
+                                        putchar(text[i++]);
+                                        continue;
+                                }
+                                if (text[i] == quote) {
+                                        i++;
+                                        break;
+                                }
+                                i++;
+                        }
+                        if (option_get(OPT_HIGHLIGHT_STRING))
+                                fputs(C_RESET, stdout);
+                        command_position = false;
+                        continue;
+                }
+                if (ch == '$') {
+                        if (option_get(OPT_HIGHLIGHT_VAR))
+                                fputs(C_MAGENTA, stdout);
+                        putchar(text[i++]);
+                        if (i < len && text[i] == '{') {
+                                int depth = 1;
+                                putchar(text[i++]);
+                                while (i < len && depth > 0) {
+                                        if (text[i] == '{') depth++;
+                                        else if (text[i] == '}') depth--;
+                                        putchar(text[i++]);
+                                }
+                        } else if (i < len && text[i] == '(') {
+                                int depth = 1;
+                                putchar(text[i++]);
+                                while (i < len && depth > 0) {
+                                        if (text[i] == '(') depth++;
+                                        else if (text[i] == ')') depth--;
+                                        putchar(text[i++]);
+                                }
+                        } else {
+                                while (i < len && (isalnum((unsigned char)text[i])
+                                                   || text[i] == '_' || text[i] == '?'
+                                                   || text[i] == '#' || text[i] == '@'
+                                                   || text[i] == '*' || text[i] == '$'
+                                                   || text[i] == '!' || text[i] == '-'))
+                                        putchar(text[i++]);
+                        }
+                        if (option_get(OPT_HIGHLIGHT_VAR))
+                                fputs(C_RESET, stdout);
+                        command_position = false;
+                        continue;
+                }
+                if (ch == '<' || ch == '>') {
+                        if (option_get(OPT_HIGHLIGHT_REDIR))
+                                fputs(C_CYAN, stdout);
+                        while (i < len && (text[i] == '<' || text[i] == '>'
+                                           || text[i] == '&' || text[i] == '|'
+                                           || isdigit((unsigned char)text[i])))
+                                putchar(text[i++]);
+                        if (option_get(OPT_HIGHLIGHT_REDIR))
+                                fputs(C_RESET, stdout);
+                        command_position = false;
+                        continue;
+                }
+                if (ch == ';' || ch == '&' || ch == '|' || ch == '(' || ch == ')') {
+                        fputs(C_RED, stdout);
+                        putchar(ch);
+                        fputs(C_RESET, stdout);
+                        i++;
+                        if (ch == ';' || ch == '&' || ch == '|' || ch == '(')
+                                command_position = true;
+                        continue;
+                }
+                if (ch == ' ' || ch == '\t') {
+                        putchar(ch);
+                        i++;
+                        continue;
+                }
+                size_t start = i;
+                while (i < len && !isspace((unsigned char)text[i])
+                       && !strchr("'\"$<>&|;()", text[i]))
+                        i++;
+                if (command_position && option_get(OPT_HIGHLIGHT_COMMAND))
+                        fputs(C_GREEN, stdout);
+                fwrite(text + start, 1, i - start, stdout);
+                if (command_position && option_get(OPT_HIGHLIGHT_COMMAND))
+                        fputs(C_RESET, stdout);
+                command_position = false;
+        }
+}
+
+/* ── rendering ── */
+
+static void render(const char *prompt, const EDIT *edit, const char *suggestion,
+                   bool visual, size_t visual_start) {
+        fputs("\r\x1b[K", stdout);
+        fputs(prompt, stdout);
+        if (visual && visual_start != edit->pos) {
+                size_t start = visual_start < edit->pos ? visual_start : edit->pos;
+                size_t end = (visual_start < edit->pos ? edit->pos : visual_start) + 1;
+                if (end > edit->len)
+                        end = edit->len;
+                fwrite(edit->data, 1, start, stdout);
+                fputs("\x1b[7m", stdout);
+                fwrite(edit->data + start, 1, end - start, stdout);
+                fputs("\x1b[0m", stdout);
+                fwrite(edit->data + end, 1, edit->len - end, stdout);
+        } else if (option_get(OPT_HIGHLIGHT)) {
+                highlight_text(edit->data, edit->len);
+        } else {
+                fwrite(edit->data, 1, edit->len, stdout);
+        }
+        if (suggestion != NULL) {
+                fputs(C_GREY, stdout);
+                fputs(suggestion, stdout);
+                fputs(C_RESET, stdout);
+        }
+        size_t tail = edit->len - edit->pos + (suggestion == NULL ? 0 : strlen(suggestion));
+        if (tail > 0)
+                printf("\x1b[%zuD", tail);
+        fflush(stdout);
+}
+
+/* ── autosuggestion ── */
+
+static char *make_suggestion(const EDIT *edit) {
+        if (!option_get(OPT_AUTOSUGGEST) || !option_get(OPT_AUTOSUGGEST_HISTORY)
+            || edit->len == 0 || edit->pos != edit->len)
+                return NULL;
+        for (size_t i = history_count; i-- > 0;) {
+                size_t len = strlen(history[i]);
+                if (len > edit->len && strncmp(history[i], edit->data, edit->len) == 0)
+                        return strdup(history[i] + edit->len);
+        }
+        return NULL;
+}
+
+/* ── completion ── */
+
+typedef struct {
+        char *items[CANDIDATE_MAX];
+        size_t count;
+} CANDIDATES;
+
+static void candidates_free(CANDIDATES *candidates) {
+        for (size_t i = 0; i < candidates->count; i++)
+                free(candidates->items[i]);
+        candidates->count = 0;
+}
+
+static void candidate_add(CANDIDATES *candidates, const char *text) {
+        if (candidates->count >= CANDIDATE_MAX)
+                return;
+        for (size_t i = 0; i < candidates->count; i++) {
+                if (strcmp(candidates->items[i], text) == 0)
+                        return;
+        }
+        candidates->items[candidates->count++] = strdup(text);
+}
+
+static bool candidate_emit(const char *name, void *arg) {
+        CANDIDATES *candidates = arg;
+        candidate_add(candidates, name);
+        return candidates->count < CANDIDATE_MAX;
+}
+
+static int candidate_compare(const void *left, const void *right) {
+        return strcmp(*(char *const *)left, *(char *const *)right);
+}
+
+static size_t word_start(const EDIT *edit) {
+        size_t i = edit->pos;
+        while (i > 0 && !word_delimiter(edit->data[i - 1]))
+                i--;
+        return i;
+}
+
+static bool at_command_position(const EDIT *edit, size_t start) {
+        size_t i = start;
+        while (i > 0 && (edit->data[i - 1] == ' ' || edit->data[i - 1] == '\t'))
+                i--;
+        if (i == 0)
+                return true;
+        char previous = edit->data[i - 1];
+        return previous == ';' || previous == '&' || previous == '|' || previous == '('
+            || previous == '\n';
+}
+
+static void complete_path(const char *prefix, CANDIDATES *candidates) {
+        const char *slash = strrchr(prefix, '/');
+        char *dir;
+        const char *base;
+        const char *open_path;
+
+        if (slash != NULL) {
+                dir = strndup(prefix, (size_t)(slash - prefix) + 1);
+                base = slash + 1;
+        } else {
+                dir = strdup("");
+                base = prefix;
+        }
+        if (dir == NULL)
+                return;
+        open_path = dir[0] == '\0' ? "." : dir;
+        DIR *directory = opendir(open_path);
+        if (directory == NULL) {
+                free(dir);
+                return;
+        }
+        size_t base_len = strlen(base);
+        struct dirent *entry;
+        while ((entry = readdir(directory)) != NULL) {
+                if (entry->d_name[0] == '.' && base[0] != '.')
+                        continue;
+                if (strncmp(entry->d_name, base, base_len) != 0)
+                        continue;
+                size_t total = strlen(dir) + strlen(entry->d_name) + 2;
+                char *candidate = malloc(total);
+                if (candidate == NULL)
+                        continue;
+                snprintf(candidate, total, "%s%s", dir, entry->d_name);
+                struct stat st;
+                if (stat(candidate, &st) == 0 && S_ISDIR(st.st_mode))
+                        strncat(candidate, "/", total - strlen(candidate) - 1);
+                candidate_add(candidates, candidate);
+                free(candidate);
+        }
+        closedir(directory);
+        free(dir);
+}
+
+typedef struct {
+        const char *prefix;
+        bool brace;
+        CANDIDATES *candidates;
+} VAR_COMPLETE_T;
+
+static bool var_complete_callback(const char *name, const char *value, void *arg) {
+        VAR_COMPLETE_T *ctx = arg;
+        size_t len = strlen(name);
+
+        (void)value;
+        if (len == 0 || strncmp(name, ctx->prefix, strlen(ctx->prefix)) != 0)
+                return true;
+        size_t total = len + 4;
+        char *candidate = malloc(total);
+        if (candidate == NULL)
+                return true;
+        if (ctx->brace)
+                snprintf(candidate, total, "${%s}", name);
+        else
+                snprintf(candidate, total, "$%s", name);
+        candidate_add(ctx->candidates, candidate);
+        free(candidate);
+        return true;
+}
+
+static void complete_variable(const char *prefix, CANDIDATES *candidates) {
+        const char *name = prefix + 1;
+        VAR_COMPLETE_T ctx = {.prefix = name, .brace = *name == '{', .candidates = candidates};
+        if (ctx.brace)
+                ctx.prefix++;
+        shellvar_each(var_complete_callback, &ctx);
+}
+
+static void replace_word(EDIT *edit, size_t start, const char *replacement, bool add_space) {
+        size_t replacement_len = strlen(replacement);
+        size_t tail_len = edit->len - edit->pos;
+        size_t new_len = start + replacement_len + (add_space ? 1 : 0) + tail_len;
+
+        edit_reserve(edit, new_len);
+        char *tail = malloc(tail_len + 1);
+        if (tail == NULL)
+                return;
+        memcpy(tail, edit->data + edit->pos, tail_len);
+        tail[tail_len] = '\0';
+        memcpy(edit->data + start, replacement, replacement_len);
+        size_t cursor = start + replacement_len;
+        if (add_space)
+                edit->data[cursor++] = ' ';
+        memcpy(edit->data + cursor, tail, tail_len + 1);
+        free(tail);
+        edit->len = new_len;
+        edit->pos = cursor;
+}
+
+static void complete(EDIT *edit) {
+        if (!option_get(OPT_COMPLETE))
+                return;
+        size_t start = word_start(edit);
+        char *prefix = strndup(edit->data + start, edit->pos - start);
+        if (prefix == NULL)
+                return;
+        CANDIDATES candidates = {0};
+
+        if (prefix[0] == '$') {
+                if (option_get(OPT_COMPLETE_VAR))
+                        complete_variable(prefix, &candidates);
+        } else if (at_command_position(edit, start)) {
+                if (option_get(OPT_COMPLETE_COMMAND))
+                        evil_complete_command(prefix, candidate_emit, &candidates);
+        } else if (option_get(OPT_COMPLETE_PATH)) {
+                complete_path(prefix, &candidates);
+        }
+
+        if (candidates.count == 0) {
+                putchar('\a');
+                fflush(stdout);
+        } else if (candidates.count == 1) {
+                bool is_dir = candidates.items[0][strlen(candidates.items[0]) - 1] == '/';
+                replace_word(edit, start, candidates.items[0], !is_dir);
+        } else {
+                qsort(candidates.items, candidates.count, sizeof(candidates.items[0]),
+                      candidate_compare);
+                size_t common = strlen(candidates.items[0]);
+                for (size_t i = 1; i < candidates.count && common > 0; i++) {
+                        size_t j = 0;
+                        while (j < common && candidates.items[0][j] == candidates.items[i][j])
+                                j++;
+                        common = j;
+                }
+                if (common > strlen(prefix)) {
+                        char *part = strndup(candidates.items[0], common);
+                        replace_word(edit, start, part, false);
+                        free(part);
+                } else {
+                        fputs("\r\n", stdout);
+                        for (size_t i = 0; i < candidates.count; i++)
+                                printf("%s%s", candidates.items[i],
+                                       i + 1 == candidates.count ? "" : "  ");
+                        fputs("\r\n", stdout);
+                }
+        }
+        candidates_free(&candidates);
+        free(prefix);
+}
+
+/* ── history navigation ── */
+
+static void history_show(EDIT *edit, int index) {
+        if (index < 0 || index >= (int)history_count) {
+                edit_set(edit, "");
+                return;
+        }
+        edit_set(edit, history[index]);
+}
+
+/* ── vim extended mode ── */
+
+typedef struct {
+        char pending;
+        int count;
+        char *yank;
+        char *undo;
+        bool visual;
+        size_t visual_start;
+} VI_STATE;
+
+static void vi_state_free(VI_STATE *vi) {
+        free(vi->yank);
+        free(vi->undo);
+        vi->yank = NULL;
+        vi->undo = NULL;
+}
+
+static void vi_save_undo(EDIT *edit, VI_STATE *vi) {
+        free(vi->undo);
+        vi->undo = strdup(edit->data);
+}
+
+static void vi_restore_undo(EDIT *edit, VI_STATE *vi) {
+        if (vi->undo != NULL) {
+                edit_set(edit, vi->undo);
+                free(vi->undo);
+                vi->undo = NULL;
+        }
+}
+
+static void edit_delete_range(EDIT *edit, size_t start, size_t end) {
+        if (start > end) { size_t swap = start; start = end; end = swap; }
+        if (end > edit->len) end = edit->len;
+        if (start >= end) { edit->pos = start; return; }
+        memmove(edit->data + start, edit->data + end, edit->len - end);
+        edit->len -= end - start;
+        edit->data[edit->len] = '\0';
+        edit->pos = start;
+}
+
+static void vi_yank_range(EDIT *edit, VI_STATE *vi, size_t start, size_t end) {
+        if (start > end) { size_t swap = start; start = end; end = swap; }
+        if (end > edit->len) end = edit->len;
+        free(vi->yank);
+        vi->yank = strndup(edit->data + start, end - start);
+}
+
+static size_t vi_word_forward(const EDIT *edit, size_t pos) {
+        while (pos < edit->len && !isspace((unsigned char)edit->data[pos])) pos++;
+        while (pos < edit->len && isspace((unsigned char)edit->data[pos])) pos++;
+        return pos;
+}
+
+static size_t vi_word_back(const EDIT *edit, size_t pos) {
+        while (pos > 0 && isspace((unsigned char)edit->data[pos - 1])) pos--;
+        while (pos > 0 && !isspace((unsigned char)edit->data[pos - 1])) pos--;
+        return pos;
+}
+
+static size_t vi_word_end(const EDIT *edit, size_t pos) {
+        if (pos < edit->len) pos++;
+        while (pos < edit->len && isspace((unsigned char)edit->data[pos])) pos++;
+        while (pos < edit->len && !isspace((unsigned char)edit->data[pos])) pos++;
+        return pos;
+}
+
+static size_t vi_motion_target(const EDIT *edit, size_t pos, char motion, bool *inclusive) {
+        *inclusive = false;
+        switch (motion) {
+        case 'h': return pos > 0 ? pos - 1 : 0;
+        case 'l': return pos < edit->len ? pos + 1 : pos;
+        case '0': return 0;
+        case '$': *inclusive = true; return edit->len;
+        case 'w': return vi_word_forward(edit, pos);
+        case 'b': return vi_word_back(edit, pos);
+        case 'e': *inclusive = true; return vi_word_end(edit, pos);
+        default: return pos;
+        }
+}
+
+static void vi_move(EDIT *edit, char motion, int count) {
+        for (int i = 0; i < count; i++) {
+                bool inclusive;
+                size_t target = vi_motion_target(edit, edit->pos, motion, &inclusive);
+                edit->pos = inclusive && target > 0 ? target - 1 : target;
+                if (edit->pos > edit->len) edit->pos = edit->len;
+        }
+}
+
+static void vi_paste(EDIT *edit, VI_STATE *vi, bool after) {
+        if (vi->yank == NULL)
+                return;
+        vi_save_undo(edit, vi);
+        size_t at = edit->pos + (after && edit->pos < edit->len ? 1 : 0);
+        size_t len = strlen(vi->yank);
+        edit_reserve(edit, edit->len + len);
+        memmove(edit->data + at + len, edit->data + at, edit->len - at);
+        memcpy(edit->data + at, vi->yank, len);
+        edit->len += len;
+        edit->data[edit->len] = '\0';
+        edit->pos = at + len - 1;
+}
+
+static bool vi_command_key(EDIT *edit, VI_STATE *vi, int ch, bool *insert, int *history_index) {
+        int count = vi->count > 0 ? vi->count : 1;
+
+        if (ch >= '1' && ch <= '9') {
+                vi->count = vi->count * 10 + (ch - '0');
+                return true;
+        }
+        if (ch == '0' && vi->count > 0) {
+                vi->count *= 10;
+                return true;
+        }
+        if (ch == 27) {
+                vi->pending = 0;
+                vi->count = 0;
+                vi->visual = false;
+                return true;
+        }
+
+        if (vi->visual) {
+                if (ch == 'd' || ch == 'y' || ch == 'c') {
+                        size_t start = vi->visual_start < edit->pos ? vi->visual_start : edit->pos;
+                        size_t end = vi->visual_start < edit->pos ? edit->pos : vi->visual_start;
+                        end++;
+                        vi_save_undo(edit, vi);
+                        vi_yank_range(edit, vi, start, end);
+                        if (ch == 'y') {
+                                edit->pos = start;
+                        } else {
+                                edit_delete_range(edit, start, end);
+                                if (ch == 'c')
+                                        *insert = true;
+                        }
+                        vi->visual = false;
+                        vi->count = 0;
+                        return true;
+                }
+                if (ch == 'v') {
+                        vi->visual = false;
+                        return true;
+                }
+                if (ch == 'h' || ch == 'l' || ch == '0' || ch == '$'
+                    || ch == 'w' || ch == 'b' || ch == 'e')
+                        vi_move(edit, (char)ch, count);
+                vi->count = 0;
+                return true;
+        }
+
+        if (vi->pending == 'r') {
+                vi->pending = 0;
+                vi_save_undo(edit, vi);
+                for (int i = 0; i < count && edit->pos + (size_t)i < edit->len; i++)
+                        edit->data[edit->pos + (size_t)i] = (char)ch;
+                vi->count = 0;
+                return true;
+        }
+        if (vi->pending == 'd' || vi->pending == 'c' || vi->pending == 'y') {
+                char op = vi->pending;
+                vi->pending = 0;
+                if (ch == op) {
+                        vi_save_undo(edit, vi);
+                        vi_yank_range(edit, vi, 0, edit->len);
+                        if (op == 'y') {
+                                edit->pos = 0;
+                        } else {
+                                edit->len = edit->pos = 0;
+                                edit->data[0] = '\0';
+                                if (op == 'c')
+                                        *insert = true;
+                        }
+                } else {
+                        size_t target = edit->pos;
+                        bool inclusive = false;
+                        for (int i = 0; i < count; i++)
+                                target = vi_motion_target(edit, target, (char)ch, &inclusive);
+                        size_t start = edit->pos < target ? edit->pos : target;
+                        size_t end = edit->pos < target ? target : edit->pos;
+                        if (inclusive)
+                                end++;
+                        vi_save_undo(edit, vi);
+                        vi_yank_range(edit, vi, start, end);
+                        if (op == 'y') {
+                                edit->pos = start;
+                        } else {
+                                edit_delete_range(edit, start, end);
+                                if (op == 'c')
+                                        *insert = true;
+                        }
+                }
+                vi->count = 0;
+                return true;
+        }
+
+        switch (ch) {
+        case 'v':
+                vi->visual = true;
+                vi->visual_start = edit->pos;
+                break;
+        case 'u':
+                vi_restore_undo(edit, vi);
+                break;
+        case 'p':
+                vi_paste(edit, vi, true);
+                break;
+        case 'P':
+                vi_paste(edit, vi, false);
+                break;
+        case 'd':
+        case 'c':
+        case 'y':
+                vi->pending = (char)ch;
+                break;
+        case 'x':
+                vi_save_undo(edit, vi);
+                vi_yank_range(edit, vi, edit->pos, edit->pos + (size_t)count);
+                edit_delete_range(edit, edit->pos, edit->pos + (size_t)count);
+                break;
+        case 'X': {
+                size_t start = edit->pos > (size_t)count ? edit->pos - (size_t)count : 0;
+                vi_save_undo(edit, vi);
+                vi_yank_range(edit, vi, start, edit->pos);
+                edit_delete_range(edit, start, edit->pos);
+                break;
+        }
+        case 'D':
+                vi_save_undo(edit, vi);
+                vi_yank_range(edit, vi, edit->pos, edit->len);
+                edit_delete_range(edit, edit->pos, edit->len);
+                break;
+        case 'C':
+                vi_save_undo(edit, vi);
+                vi_yank_range(edit, vi, edit->pos, edit->len);
+                edit_delete_range(edit, edit->pos, edit->len);
+                *insert = true;
+                break;
+        case 's':
+                vi_save_undo(edit, vi);
+                vi_yank_range(edit, vi, edit->pos, edit->pos + (size_t)count);
+                edit_delete_range(edit, edit->pos, edit->pos + (size_t)count);
+                *insert = true;
+                break;
+        case 'S':
+                vi_save_undo(edit, vi);
+                vi_yank_range(edit, vi, 0, edit->len);
+                edit->len = edit->pos = 0;
+                edit->data[0] = '\0';
+                *insert = true;
+                break;
+        case 'r':
+                vi->pending = 'r';
+                break;
+        case '~':
+                vi_save_undo(edit, vi);
+                for (int i = 0; i < count && edit->pos + (size_t)i < edit->len; i++) {
+                        char *c = &edit->data[edit->pos + (size_t)i];
+                        *c = islower((unsigned char)*c) ? (char)toupper((unsigned char)*c)
+                                                       : (char)tolower((unsigned char)*c);
+                }
+                break;
+        case 'h': case 'l': case '0': case '$': case 'w': case 'b': case 'e':
+                vi_move(edit, (char)ch, count);
+                break;
+        case 'i': *insert = true; break;
+        case 'a': if (edit->pos < edit->len) edit->pos++; *insert = true; break;
+        case 'I': edit->pos = 0; *insert = true; break;
+        case 'A': edit->pos = edit->len; *insert = true; break;
+        case 'k':
+                for (int i = 0; i < count && *history_index > 0; i++) (*history_index)--;
+                history_show(edit, *history_index);
+                break;
+        case 'j':
+                for (int i = 0; i < count && *history_index < (int)history_count; i++) (*history_index)++;
+                history_show(edit, *history_index);
+                break;
+        default:
+                break;
+        }
+        vi->count = 0;
+        return true;
+}
+
+/* ── main readline loop ── */
+
+static char *fallback_readline(const char *prompt) {
+        fputs(prompt, stdout);
+        fflush(stdout);
+        char *line = NULL;
+        size_t cap = 0;
+        ssize_t len = getline(&line, &cap, stdin);
+        if (len == -1) {
+                free(line);
+                return NULL;
+        }
+        if (len > 0 && line[len - 1] == '\n')
+                line[len - 1] = '\0';
+        return line;
+}
+
+char * nullable evil_readline(const char * nonnull prompt) {
+        if (!isatty(STDIN_FILENO) || !option_get(OPT_LINEEDIT))
+                return fallback_readline(prompt);
+
+        history_load();
+        TERM_STATE terminal = {0};
+        if (!raw_enter(&terminal))
+                return fallback_readline(prompt);
+
+        EDIT edit;
+        edit_init(&edit);
+        int history_index = (int)history_count;
+        bool vi_insert = true;
+        char vi_pending = 0;
+        VI_STATE vi_state = {0};
+
+        for (;;) {
+                char *suggestion = make_suggestion(&edit);
+                render(prompt, &edit, suggestion, vi_state.visual, vi_state.visual_start);
+                free(suggestion);
+
+                int ch = read_byte();
+                if (ch == -1) {
+                        raw_leave(&terminal);
+                        vi_state_free(&vi_state);
+                        edit_free(&edit);
+                        return NULL;
+                }
+                if (ch == '\r' || ch == '\n') {
+                        edit.pos = edit.len;
+                        putchar('\n');
+                        fflush(stdout);
+                        raw_leave(&terminal);
+                        char *line = strdup(edit.data);
+                        history_add(line);
+                        vi_state_free(&vi_state);
+                        edit_free(&edit);
+                        return line;
+                }
+                if (ch == 3) { /* Ctrl-C */
+                        fputs("^C\r\n", stdout);
+                        fflush(stdout);
+                        raw_leave(&terminal);
+                        vi_state_free(&vi_state);
+                        edit_free(&edit);
+                        return strdup("");
+                }
+                if (ch == 4) { /* Ctrl-D */
+                        if (edit.len == 0) {
+                                raw_leave(&terminal);
+                                vi_state_free(&vi_state);
+                                edit_free(&edit);
+                                return NULL;
+                        }
+                        edit_delete_at(&edit);
+                        continue;
+                }
+                if ((evil_option_vi_mode() || option_get(OPT_VIM)) && !vi_insert) {
+                        if (option_get(OPT_VIM)) {
+                                vi_command_key(&edit, &vi_state, ch, &vi_insert, &history_index);
+                                continue;
+                        }
+                        if (ch == 27) {
+                                int next = read_byte_timeout(50);
+                                if (next == '[') {
+                                        int third = read_byte();
+                                        if (third == 'A') { if (history_index > 0) history_index--; history_show(&edit, history_index); }
+                                        else if (third == 'B') { if (history_index < (int)history_count) history_index++; history_show(&edit, history_index); }
+                                        else if (third == 'C') { if (edit.pos < edit.len) edit.pos++; }
+                                        else if (third == 'D') { if (edit.pos > 0) edit.pos--; }
+                                        else if (third == 'H') edit.pos = 0;
+                                        else if (third == 'F') edit.pos = edit.len;
+                                }
+                                continue;
+                        }
+                        if (vi_pending == 'd') {
+                                vi_pending = 0;
+                                if (ch == 'd') { edit.len = edit.pos = 0; edit.data[0] = '\0'; }
+                                continue;
+                        }
+                        if (vi_pending == 'c') {
+                                vi_pending = 0;
+                                if (ch == 'c') { edit.len = edit.pos; edit.data[edit.len] = '\0'; vi_insert = true; }
+                                continue;
+                        }
+                        if (vi_pending == 'r') {
+                                vi_pending = 0;
+                                if (edit.pos < edit.len) edit.data[edit.pos] = (char)ch;
+                                continue;
+                        }
+                        switch (ch) {
+                        case 'i': vi_insert = true; break;
+                        case 'a': if (edit.pos < edit.len) edit.pos++; vi_insert = true; break;
+                        case 'I': edit.pos = 0; vi_insert = true; break;
+                        case 'A': edit.pos = edit.len; vi_insert = true; break;
+                        case 'h': case 127: case 8: if (edit.pos > 0) edit.pos--; break;
+                        case 'l': if (edit.pos < edit.len) edit.pos++; break;
+                        case '0': edit.pos = 0; break;
+                        case '$': edit.pos = edit.len; break;
+                        case 'x': edit_delete_at(&edit); break;
+                        case 'X': edit_delete_before(&edit); break;
+                        case 'k': if (history_index > 0) history_index--; history_show(&edit, history_index); break;
+                        case 'j': if (history_index < (int)history_count) history_index++; history_show(&edit, history_index); break;
+                        case 'w':
+                                while (edit.pos < edit.len && !isspace((unsigned char)edit.data[edit.pos])) edit.pos++;
+                                while (edit.pos < edit.len && isspace((unsigned char)edit.data[edit.pos])) edit.pos++;
+                                break;
+                        case 'b':
+                                while (edit.pos > 0 && isspace((unsigned char)edit.data[edit.pos - 1])) edit.pos--;
+                                while (edit.pos > 0 && !isspace((unsigned char)edit.data[edit.pos - 1])) edit.pos--;
+                                break;
+                        case 'd': vi_pending = 'd'; break;
+                        case 'c': vi_pending = 'c'; break;
+                        case 'r': vi_pending = 'r'; break;
+                        case 'D': edit.len = edit.pos; edit.data[edit.len] = '\0'; break;
+                        case 'C': edit.len = edit.pos; edit.data[edit.len] = '\0'; vi_insert = true; break;
+                        default: break;
+                        }
+                        continue;
+                }
+                if (ch == 127 || ch == 8) {
+                        edit_delete_before(&edit);
+                        continue;
+                }
+                if (ch == 1) { edit.pos = 0; continue; }                 /* Ctrl-A */
+                if (ch == 5) { edit.pos = edit.len; continue; }          /* Ctrl-E */
+                if (ch == 2) { if (edit.pos > 0) edit.pos--; continue; } /* Ctrl-B */
+                if (ch == 6) { if (edit.pos < edit.len) edit.pos++; continue; } /* Ctrl-F */
+                if (ch == 11) { edit.len = edit.pos; edit.data[edit.len] = '\0'; continue; } /* Ctrl-K */
+                if (ch == 21) { /* Ctrl-U */
+                        memmove(edit.data, edit.data + edit.pos, edit.len - edit.pos);
+                        edit.len -= edit.pos;
+                        edit.pos = 0;
+                        edit.data[edit.len] = '\0';
+                        continue;
+                }
+                if (ch == 23) { /* Ctrl-W */
+                        while (edit.pos > 0 && edit.data[edit.pos - 1] == ' ')
+                                edit_delete_before(&edit);
+                        while (edit.pos > 0 && edit.data[edit.pos - 1] != ' ')
+                                edit_delete_before(&edit);
+                        continue;
+                }
+                if (ch == 12) { /* Ctrl-L */
+                        fputs("\x1b[2J\x1b[H", stdout);
+                        continue;
+                }
+                if (ch == 9) { /* Tab */
+                        complete(&edit);
+                        continue;
+                }
+                if (ch == 27) { /* escape sequence or vi mode switch */
+                        int next = read_byte_timeout(50);
+                        if (next == -1) {
+                                if (evil_option_vi_mode()) {
+                                        vi_insert = false;
+                                        if (edit.pos > 0)
+                                                edit.pos--;
+                                }
+                                continue;
+                        }
+                        if (next == '[') {
+                                int third = read_byte();
+                                if (third == 'A') { /* up */
+                                        if (history_index > 0)
+                                                history_index--;
+                                        history_show(&edit, history_index);
+                                } else if (third == 'B') { /* down */
+                                        if (history_index < (int)history_count)
+                                                history_index++;
+                                        history_show(&edit, history_index);
+                                } else if (third == 'C') { /* right */
+                                        if (edit.pos < edit.len) {
+                                                edit.pos++;
+                                        } else {
+                                                char *suggestion = make_suggestion(&edit);
+                                                if (suggestion != NULL) {
+                                                        edit_insert_text(&edit, suggestion);
+                                                        free(suggestion);
+                                                }
+                                        }
+                                } else if (third == 'D') { /* left */
+                                        if (edit.pos > 0) edit.pos--;
+                                } else if (third == 'H') {
+                                        edit.pos = 0;
+                                } else if (third == 'F') {
+                                        edit.pos = edit.len;
+                                } else if (third >= '0' && third <= '9') {
+                                        int fourth = read_byte();
+                                        if (fourth == '~') {
+                                                if (third == '3')
+                                                        edit_delete_at(&edit);
+                                                else if (third == '1' || third == '7')
+                                                        edit.pos = 0;
+                                                else if (third == '4' || third == '8')
+                                                        edit.pos = edit.len;
+                                        }
+                                }
+                        }
+                        continue;
+                }
+                if (ch >= 32 && ch < 127) {
+                        edit_insert(&edit, (char)ch);
+                        history_index = (int)history_count;
+                }
+        }
+}

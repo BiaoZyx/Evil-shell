@@ -2,7 +2,7 @@
 #ifndef SH_MAIN_H
 #define SH_MAIN_H
 
-#include "include/evilgeneral.h"
+#include "evilgeneral.h"
 
 struct user_str {
         uid_t uid, euid, saveuid;

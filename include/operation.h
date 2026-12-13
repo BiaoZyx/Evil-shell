@@ -2,8 +2,8 @@
 #ifndef SH_OPERATION_H
 #define SH_OPERATION_H
 
-#include "include/evilgeneral.h"
-#include "libs/memm.h"               /* STALLOC_T */
+#include "evilgeneral.h"
+#include "memm.h"               /* STAREA_T */
 
 /* ── 前向声明 ── */
 
@@ -14,16 +14,23 @@ typedef struct command_str COMMAND_T;/* WE_CMDSUBST */
 /* ── 枚举 ── */
 
 typedef enum we_type {
-    WE_LITERAL, WE_VAR, WE_CMDSUBST, WE_ARITH, WE_TILDE,
+    WE_LITERAL, WE_VAR, WE_CMDSUBST, WE_ARITH, WE_TILDE, WE_ARRAY,
 } WE_TYPE;
 
 typedef enum var_subop {
     V_NONE, V_INDIRECT, V_LEN, V_CASE,
     V_DEFAULT, V_ASSIGN, V_ERROR, V_ALT,
     V_PREFIX, V_SUFFIX, V_PATSUBST, V_SUBSTR,
+    V_ARRAY, V_ARRAY_LEN, V_ARRAY_KEYS,
 } VAR_SUBOP;
 
-typedef enum { WE_F_QUOTED = 0x01, WE_F_HAD_UNQUOTED = 0x02 } WE_FLAGS;
+typedef enum {
+    WE_F_QUOTED = 0x01,
+    WE_F_HAD_UNQUOTED = 0x02,
+    WE_F_PARAM_COLON = 0x04,
+    WE_F_PARAM_LONG = 0x08,
+    WE_F_ARRAY_APPEND = 0x10,
+} WE_FLAGS;
 
 typedef enum cmd_type {
     CMD_FOR, CMD_CASE, CMD_WHILE, CMD_IF, CMD_SIMPLE,
@@ -77,11 +84,12 @@ struct we_s {
     union {
         char *nonnull literal;                     /* WE_LITERAL */
         struct { WORD_T name; int case_op; } var_simple;
-        struct { WORD_T name; WE_T *nullable word; } var_word;
+        struct { WORD_T name; struct word_list_s *nullable words; } var_word;
         struct { WORD_T name; WE_T *nullable a; WE_T *nullable b; } var_pair;
         COMMAND_T *nullable cmd;                   /* WE_CMDSUBST */
         WE_T *nullable arith;                      /* WE_ARITH */
         char *nullable prefix;                     /* WE_TILDE */
+        struct { WORD_T name; struct word_list_s *nullable words; } array; /* WE_ARRAY */
     } data;
 };
 
@@ -128,7 +136,8 @@ typedef struct element_s {
 
 struct for_cmd {
     char *nonnull var_name;
-    WORD_LIST_T *nullable map_list;  /* NULL = "$@" */
+    WORD_LIST_T *nullable map_list;  /* NULL = "$@" unless has_in_list */
+    bool has_in_list;                /* `for x in;` iterates zero times */
     COMMAND_T *nonnull body;
 };
 
@@ -184,6 +193,7 @@ struct cond_cmd {
     WORD_T *nullable op;             /* TERM 时 NULL */
     struct cond_cmd *nullable left;
     struct cond_cmd *nullable right;
+    char *nullable expression;       /* raw [[ ... ]] text */
 };
 
 struct coproc_cmd {

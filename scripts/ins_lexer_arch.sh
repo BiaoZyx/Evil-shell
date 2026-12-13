@@ -6,7 +6,7 @@ F=/home/hllrgb/sh-dev/src/ARCH.md
 L=$(grep -n 'WE_LITERAL("bcd")' "$F" | head -1 | cut -d: -f1)
 INSERT=$((L + 1))
 
-/home/hllrgb/sh-dev/src/utils/replace_lines "$F" "$INSERT" "$INSERT" <<'LEXDESIGN'
+/home/hllrgb/sh-dev/utils/replace_lines "$F" "$INSERT" "$INSERT" <<'LEXDESIGN'
 
 ### 主 parser / lexer 架构
 

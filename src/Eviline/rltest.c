@@ -1,8 +1,8 @@
 /* vim: set ts=8 sw=8 sts=8 et: */
-#include "include/evilgeneral.h"
+#include "evilgeneral.h"
 
 #include "bind.h"
-#include "libs/memm.h"
+#include "memm.h"
 #include <bits/termios_inlines.h>
 #include <locale.h>
 #include <stddef.h>

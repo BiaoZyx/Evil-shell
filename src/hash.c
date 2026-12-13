@@ -3,7 +3,7 @@
 #include "evilgeneral.h"
 
 #include "hash.h"
-#include "libs/memm.h"
+#include "memm.h"
 #include "rapidhash.h"
 
 static void hash_abort(const char * nonnull message) {
@@ -254,4 +254,94 @@ nodiscard SUCCESS_T hash_rm_hashed(HASHTAB_T * nonnull table,
         hash_unlink_entry(table, entry);
         hash_entry_free(entry);
         return SUCCESS;
+}
+
+/* ── Compatibility wrappers for callers of the original hash API ── */
+
+nodiscard HASHTAB_T * nonnull hash_create(size_t bucket_num) {
+        return hash_tab_create(bucket_num);
+}
+
+void hash_destroy(HASHTAB_T * nullable table,
+                  void (*nullable value_destroy)(void * nullable value)) {
+        if (table == NULL)
+                return;
+
+        if (value_destroy != NULL) {
+                HASH_ENTRY_T * nullable entry = table->head;
+                while (entry != NULL) {
+                        HASH_ENTRY_T * nullable next = entry->entry_next;
+                        value_destroy(entry->value);
+                        entry = next;
+                }
+        }
+        hash_tab_destroy(table);
+}
+
+nodiscard void * nullable hash_get_with_hash(HASHTAB_T * nonnull table,
+                                             const void * nonnull key,
+                                             size_t keylen,
+                                             uint64_t hash) {
+        HASH_ENTRY_T * nullable entry
+            = hash_find_entry_hashed(table, hash, (const char *)key, keylen);
+        return entry == NULL ? NULL : entry->value;
+}
+
+nodiscard void * nullable hash_get(HASHTAB_T * nonnull table,
+                                   const void * nonnull key,
+                                   size_t keylen) {
+        return hash_get_with_hash(table, key, keylen, hash_calculate(key, keylen));
+}
+
+HASH_ENTRY_T * nonnull hash_set_with_hash(HASHTAB_T * nonnull table,
+                                          const void * nonnull key,
+                                          size_t keylen,
+                                          uint64_t hash,
+                                          void * nullable value) {
+        HASH_ENTRY_T * nullable entry
+            = hash_find_entry_hashed(table, hash, (const char *)key, keylen);
+        if (entry != NULL) {
+                entry->value = value;
+                return entry;
+        }
+
+        hash_link_entry(
+            table, hash_entry_new(hash, (const char *)key, keylen, value));
+        return hash_find_entry_hashed(table, hash, (const char *)key, keylen);
+}
+
+HASH_ENTRY_T * nonnull hash_set(HASHTAB_T * nonnull table,
+                                const void * nonnull key,
+                                size_t keylen,
+                                void * nullable value) {
+        return hash_set_with_hash(
+            table, key, keylen, hash_calculate(key, keylen), value);
+}
+
+bool hash_delete_with_hash(HASHTAB_T * nonnull table,
+                           const void * nonnull key,
+                           size_t keylen,
+                           uint64_t hash,
+                           void (*nullable value_destroy)(void * nullable value)) {
+        HASH_ENTRY_T * nullable entry
+            = hash_find_entry_hashed(table, hash, (const char *)key, keylen);
+        if (entry == NULL)
+                return false;
+
+        if (value_destroy != NULL)
+                value_destroy(entry->value);
+        (void)hash_rm_hashed(table, hash, (const char *)key, keylen);
+        return true;
+}
+
+bool hash_delete(HASHTAB_T * nonnull table,
+                 const void * nonnull key,
+                 size_t keylen,
+                 void (*nullable value_destroy)(void * nullable value)) {
+        return hash_delete_with_hash(
+            table, key, keylen, hash_calculate(key, keylen), value_destroy);
+}
+
+nodiscard HASH_ENTRY_T * nullable hash_next(HASH_ENTRY_T * nonnull entry) {
+        return entry->entry_next;
 }

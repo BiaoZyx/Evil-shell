@@ -2,7 +2,7 @@
 #ifndef SH_VARIABLES_H
 #define SH_VARIABLES_H
 
-#include "include/evilgeneral.h"
+#include "evilgeneral.h"
 
 #include "hash.h"
 

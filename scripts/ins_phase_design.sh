@@ -6,7 +6,7 @@ F=/home/hllrgb/sh-dev/src/ARCH.md
 L=$(grep -n 'operate.c 遍历 WE_T\[] 逐节点求值。' "$F" | head -1 | cut -d: -f1)
 INSERT=$((L + 1))
 
-/home/hllrgb/sh-dev/src/utils/replace_lines "$F" "$INSERT" "$INSERT" <<'WORDDESIGN'
+/home/hllrgb/sh-dev/utils/replace_lines "$F" "$INSERT" "$INSERT" <<'WORDDESIGN'
 
 ### Word parser 两阶段
 

@@ -1,7 +1,7 @@
 /* vim: set ts=8 sw=8 nu rnu sts=8 et: */
-#include "include/evilgeneral.h"
+#include "evilgeneral.h"
 
-#include "libs/memm.h"
+#include "memm.h"
 #include "process.h"
 #include "signals.h"
 
@@ -56,7 +56,7 @@ void proc_table_destroy(PROC_TABLE_T * nonnull table) {
         while (entry != NULL) {
                 if (entry->value != NULL)
                         xfree(entry->value);
-                entry = entry->iter_next;
+                entry = entry->entry_next;
         }
         hash_destroy(table->live.tab, NULL);
         table->live.tab   = NULL;

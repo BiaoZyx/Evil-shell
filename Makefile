@@ -1,25 +1,64 @@
-CC ?= clang
+# Evil-Shell build.
+#
+# Layout:
+#   src/     shell sources (src/Eviline has its own build)
+#   libs/    support library sources
+#   include/ all project headers
+#   build/   objects, dependency files and the executable
+
+ifeq ($(origin CC),default)
+CC := clang
+endif
+
 SRC_DIR := src
-BUILD_DIR := /tmp/sh-dev-bear-objects
+LIB_DIR := libs
+INC_DIR := include
+BLD_DIR := build
 
-CFLAGS := -std=c23 \
-        -Wall -Wextra -Wpedantic \
-        -Wno-nullability-extension \
-        -I$(CURDIR)/$(SRC_DIR)
+TARGET  := $(BLD_DIR)/evil-shell
 
-SOURCES := $(shell find $(SRC_DIR) -type f -name '*.c' | sort)
-OBJECTS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
+CPPFLAGS := -I$(INC_DIR)
+CFLAGS   := -std=c23 -O2 -g \
+            -Wall -Wextra -Wpedantic \
+            -Wno-nullability-extension -Wno-nullability-completeness
+DEPFLAGS := -MMD -MP
+LDFLAGS  ?=
+LDLIBS   ?=
 
-.PHONY: all clean print-sources
+SRCS := $(sort $(wildcard $(SRC_DIR)/*.c) $(wildcard $(LIB_DIR)/*.c))
+OBJS := $(patsubst $(SRC_DIR)/%.c,$(BLD_DIR)/%.o,$(filter $(SRC_DIR)/%.c,$(SRCS)))
+OBJS += $(patsubst $(LIB_DIR)/%.c,$(BLD_DIR)/$(LIB_DIR)/%.o,$(filter $(LIB_DIR)/%.c,$(SRCS)))
+DEPS := $(OBJS:.o=.d)
 
-all: $(OBJECTS)
+.PHONY: all clean run test print-sources
 
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
+all: $(TARGET)
+
+$(TARGET): $(OBJS)
+	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+$(BLD_DIR)/%.o: $(SRC_DIR)/%.c
 	@mkdir -p $(dir $@)
-	-$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+$(BLD_DIR)/$(LIB_DIR)/%.o: $(LIB_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+test: $(TARGET)
+	@tests/posix.sh /bin/sh
+	@if command -v dash >/dev/null 2>&1; then tests/posix.sh dash; fi
+	@if command -v yash >/dev/null 2>&1; then tests/posix.sh yash; fi
 
 print-sources:
-	@printf '%s\n' $(SOURCES)
+	@printf '%s\n' $(SRCS)
+
+run: $(TARGET)
+	@$(TARGET)
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BLD_DIR)
+
+.DELETE_ON_ERROR:
+
+-include $(DEPS)

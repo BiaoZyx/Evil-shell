@@ -2,7 +2,7 @@
 #ifndef SH_EVILINE_BIND_H
 #define SH_EVILINE_BIND_H
 
-#include "include/evilgeneral.h"
+#include "evilgeneral.h"
 
 #include <stdint.h>
 
