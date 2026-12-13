@@ -406,16 +406,18 @@ static void highlight_text(const char *text, size_t len) {
 /* ── rendering ── */
 
 static void render(const char *prompt, const EDIT *edit, const char *suggestion,
-                   bool visual, size_t visual_start) {
+                   bool visual, size_t visual_start, bool first) {
         size_t prompt_lines = 0;
         for (const char *p = prompt; *p != '\0'; p++) {
                 if (*p == '\n')
                         prompt_lines++;
         }
-        if (prompt_lines > 0)
-                printf("\x1b[%zuA", prompt_lines);
-        fputs("\r", stdout);
-        fputs(prompt_lines > 0 ? "\x1b[J" : "\x1b[K", stdout);
+        if (!first) {
+                if (prompt_lines > 0)
+                        printf("\x1b[%zuA", prompt_lines);
+                fputs("\r", stdout);
+                fputs(prompt_lines > 0 ? "\x1b[J" : "\x1b[K", stdout);
+        }
         fputs(prompt, stdout);
         if (visual && visual_start != edit->pos) {
                 size_t start = visual_start < edit->pos ? visual_start : edit->pos;
@@ -508,11 +510,39 @@ static bool at_command_position(const EDIT *edit, size_t start) {
             || previous == '\n';
 }
 
+static char *expand_tilde_path(const char *path) {
+        const char *slash;
+        char *user;
+        const char *home;
+        char *result;
+
+        if (path[0] != '~')
+                return strdup(path);
+        slash = strchr(path, '/');
+        size_t name_len = slash == NULL ? strlen(path) - 1 : (size_t)(slash - path - 1);
+        if (name_len == 0) {
+                home = shellvar_get("HOME");
+        } else {
+                user = strndup(path + 1, name_len);
+                struct passwd *entry = user == NULL ? NULL : getpwnam(user);
+                free(user);
+                home = entry == NULL ? NULL : entry->pw_dir;
+        }
+        if (home == NULL)
+                return strdup(path);
+        const char *rest = slash == NULL ? "" : slash;
+        size_t total = strlen(home) + strlen(rest) + 1;
+        result = malloc(total);
+        if (result != NULL)
+                snprintf(result, total, "%s%s", home, rest);
+        return result;
+}
+
 static void complete_path(const char *prefix, CANDIDATES *candidates) {
         const char *slash = strrchr(prefix, '/');
         char *dir;
         const char *base;
-        const char *open_path;
+        char *open_path;
 
         if (slash != NULL) {
                 dir = strndup(prefix, (size_t)(slash - prefix) + 1);
@@ -523,9 +553,13 @@ static void complete_path(const char *prefix, CANDIDATES *candidates) {
         }
         if (dir == NULL)
                 return;
-        open_path = dir[0] == '\0' ? "." : dir;
-        DIR *directory = opendir(open_path);
+        if (dir[0] == '\0')
+                open_path = strdup(".");
+        else
+                open_path = expand_tilde_path(dir);
+        DIR *directory = open_path == NULL ? NULL : opendir(open_path);
         if (directory == NULL) {
+                free(open_path);
                 free(dir);
                 return;
         }
@@ -538,16 +572,24 @@ static void complete_path(const char *prefix, CANDIDATES *candidates) {
                         continue;
                 size_t total = strlen(dir) + strlen(entry->d_name) + 2;
                 char *candidate = malloc(total);
-                if (candidate == NULL)
+                char *full = malloc(strlen(open_path) + strlen(entry->d_name) + 2);
+                if (candidate == NULL || full == NULL) {
+                        free(candidate);
+                        free(full);
                         continue;
+                }
                 snprintf(candidate, total, "%s%s", dir, entry->d_name);
+                snprintf(full, strlen(open_path) + strlen(entry->d_name) + 2,
+                         "%s%s", open_path, entry->d_name);
                 struct stat st;
-                if (stat(candidate, &st) == 0 && S_ISDIR(st.st_mode))
+                if (stat(full, &st) == 0 && S_ISDIR(st.st_mode))
                         strncat(candidate, "/", total - strlen(candidate) - 1);
                 candidate_add(candidates, candidate);
+                free(full);
                 free(candidate);
         }
         closedir(directory);
+        free(open_path);
         free(dir);
 }
 
@@ -981,12 +1023,15 @@ char * nullable evil_readline(const char * nonnull prompt) {
         edit_init(&edit);
         int history_index = (int)history_count;
         bool vi_insert = true;
+        bool first_render = true;
         char vi_pending = 0;
         VI_STATE vi_state = {0};
 
         for (;;) {
                 char *suggestion = make_suggestion(&edit);
-                render(prompt, &edit, suggestion, vi_state.visual, vi_state.visual_start);
+                render(prompt, &edit, suggestion, vi_state.visual, vi_state.visual_start,
+                       first_render);
+                first_render = false;
                 free(suggestion);
 
                 int ch = read_byte();
@@ -998,7 +1043,7 @@ char * nullable evil_readline(const char * nonnull prompt) {
                 }
                 if (ch == '\r' || ch == '\n') {
                         edit.pos = edit.len;
-                        render(prompt, &edit, NULL, false, 0); /* drop the grey suggestion */
+                        render(prompt, &edit, NULL, false, 0, false); /* drop the grey suggestion */
                         putchar('\n');
                         fflush(stdout);
                         raw_leave(&terminal);

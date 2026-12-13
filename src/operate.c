@@ -353,6 +353,7 @@ typedef struct {
         const char *subscript;
         size_t subscript_len;
         const char *value;
+        bool append;
 } ASSIGN_PARTS;
 
 static bool parse_assignment_text(const char *text, ASSIGN_PARTS *parts) {
@@ -376,16 +377,17 @@ static bool parse_assignment_text(const char *text, ASSIGN_PARTS *parts) {
                 parts->subscript_len = (size_t)(close - (p + 1));
                 p = close + 1;
         }
+        parts->append = false;
+        if (*p == '+' && p[1] == '=') {
+                parts->append = true;
+                p++;
+        }
         if (*p != '=')
                 return false;
         parts->value = p + 1;
         return true;
 }
 
-static bool is_assignment(const char *word) {
-        ASSIGN_PARTS parts;
-        return parse_assignment_text(word, &parts);
-}
 
 static struct timespec shell_start_time;
 static bool shell_start_valid;
@@ -1187,6 +1189,33 @@ static void append_arithmetic(BUF *out, const char *expression) {
         buf_append(out, number);
 }
 
+static const char *array_key(const char *name, const char *subscript, char *buffer,
+                            size_t cap) {
+        long long index;
+        if (shellvar_is_assoc(name) || subscript[0] == '\0')
+                return subscript;
+        if (arithmetic_value(subscript, &index)) {
+                snprintf(buffer, cap, "%lld", index);
+                return buffer;
+        }
+        return subscript;
+}
+
+static const char *array_element(const char *name, const char *subscript) {
+        char buffer[64];
+        return shellvar_array_get(name, array_key(name, subscript, buffer, sizeof(buffer)));
+}
+
+static bool array_set_element(const char *name, const char *subscript, const char *value) {
+        char buffer[64];
+        return shellvar_array_set(name, array_key(name, subscript, buffer, sizeof(buffer)), value);
+}
+
+static bool array_unset_element(const char *name, const char *subscript) {
+        char buffer[64];
+        return shellvar_array_unset(name, array_key(name, subscript, buffer, sizeof(buffer)));
+}
+
 static bool array_collect_cb(const char *key, const char *value, void *arg) {
         ARGV *argv = arg;
         (void)key;
@@ -1411,7 +1440,7 @@ static char *render_word(const WORD_T *word) {
                                             || strcmp(subscript, "*") == 0) {
                                                 length = shellvar_array_count(name);
                                         } else {
-                                                const char *v = shellvar_array_get(name, subscript);
+                                                const char *v = array_element(name, subscript);
                                                 length = v == NULL ? 0 : strlen(v);
                                         }
                                         snprintf(number, sizeof(number), "%zu", length);
@@ -1424,7 +1453,7 @@ static char *render_word(const WORD_T *word) {
                                                              : ' ';
                                         array_join(&out, name, separator);
                                 } else {
-                                        const char *v = shellvar_array_get(name, subscript);
+                                        const char *v = array_element(name, subscript);
                                         if (v != NULL)
                                                 buf_append(&out, v);
                                 }
@@ -2298,7 +2327,7 @@ static void expand_word_argv(const WORD_T *word, ARGV *argv) {
                                             || strcmp(subscript, "*") == 0)
                                                 length = shellvar_array_count(name);
                                         else {
-                                                const char *v = shellvar_array_get(name, subscript);
+                                                const char *v = array_element(name, subscript);
                                                 length = v == NULL ? 0 : strlen(v);
                                         }
                                         snprintf(number, sizeof(number), "%zu", length);
@@ -2346,7 +2375,7 @@ static void expand_word_argv(const WORD_T *word, ARGV *argv) {
                                         }
                                         argv_free(&values);
                                 } else {
-                                        const char *v = shellvar_array_get(name, subscript);
+                                        const char *v = array_element(name, subscript);
                                         if (v != NULL)
                                                 append_split(&fields, &current, &pattern, v,
                                                              quoted, ifs, &keep_empty);
@@ -2857,18 +2886,11 @@ typedef struct {
         char *old_value;
         bool was_set;
         bool was_exported;
+        char *subscript;
+        char *old_element;
+        bool element_existed;
 } ENV_SAVE;
 
-static bool assignment_parts(const char *rendered, char **name, char **value) {
-        const char *equals;
-
-        if (!is_assignment(rendered))
-                return false;
-        equals = strchr(rendered, '=');
-        *name = shell_strndup(rendered, (size_t)(equals - rendered));
-        *value = shell_strdup(equals + 1);
-        return true;
-}
 
 static bool assign_array_word(const WORD_T *word) {
         WE_T *array = word->elements;
@@ -2928,10 +2950,30 @@ static bool apply_assignment(const char *rendered) {
         if (parts.has_subscript) {
                 char *subscript = shell_strndup(parts.subscript, parts.subscript_len);
                 (void)shellvar_make_array(name, false);
-                ok = shellvar_array_set(name, subscript, parts.value);
+                if (parts.append) {
+                        const char *old = array_element(name, subscript);
+                        BUF joined;
+                        buf_init(&joined);
+                        if (old != NULL)
+                                buf_append(&joined, old);
+                        buf_append(&joined, parts.value);
+                        ok = array_set_element(name, subscript, joined.data);
+                        free(joined.data);
+                } else {
+                        ok = array_set_element(name, subscript, parts.value);
+                }
                 if (ok && opt_allexport)
                         (void)shellvar_export(name, true);
                 free(subscript);
+        } else if (parts.append) {
+                const char *old = shellvar_get(name);
+                BUF joined;
+                buf_init(&joined);
+                if (old != NULL)
+                        buf_append(&joined, old);
+                buf_append(&joined, parts.value);
+                ok = shell_setenv(name, joined.data, 1) == 0;
+                free(joined.data);
         } else {
                 ok = shell_setenv(name, parts.value, 1) == 0;
         }
@@ -2940,27 +2982,72 @@ static bool apply_assignment(const char *rendered) {
 }
 
 static bool apply_assignment_save(const char *rendered, ENV_SAVE *save) {
-        char *name = NULL;
-        char *value = NULL;
-        const char *old;
+        ASSIGN_PARTS parts;
 
-        if (!assignment_parts(rendered, &name, &value))
+        if (!parse_assignment_text(rendered, &parts))
                 return false;
-        old = shellvar_get(name);
-        save->name = name;
-        save->was_set = shellvar_exists(name);
-        save->was_exported = shellvar_is_exported(name);
+        save->name = shell_strndup(rendered, parts.name_len);
+        save->subscript = NULL;
+        save->old_element = NULL;
+        save->element_existed = false;
+        if (parts.has_subscript) {
+                char *sub = shell_strndup(parts.subscript, parts.subscript_len);
+                const char *old = array_element(save->name, sub);
+                save->subscript = shell_strdup(sub);
+                save->element_existed = old != NULL;
+                save->old_element = old == NULL ? NULL : shell_strdup(old);
+                (void)shellvar_make_array(save->name, false);
+                bool ok;
+                if (parts.append) {
+                        BUF joined;
+                        buf_init(&joined);
+                        if (old != NULL)
+                                buf_append(&joined, old);
+                        buf_append(&joined, parts.value);
+                        ok = array_set_element(save->name, sub, joined.data);
+                        free(joined.data);
+                } else {
+                        ok = array_set_element(save->name, sub, parts.value);
+                }
+                free(sub);
+                return ok;
+        }
+        const char *old = shellvar_get(save->name);
+        save->was_set = shellvar_exists(save->name);
+        save->was_exported = shellvar_is_exported(save->name);
         save->old_value = old == NULL ? NULL : shell_strdup(old);
-        bool ok = shell_setenv(name, value, 1) == 0;
+        bool ok;
+        if (parts.append) {
+                BUF joined;
+                buf_init(&joined);
+                if (old != NULL)
+                        buf_append(&joined, old);
+                buf_append(&joined, parts.value);
+                ok = shell_setenv(save->name, joined.data, 1) == 0;
+                free(joined.data);
+        } else {
+                ok = shell_setenv(save->name, parts.value, 1) == 0;
+        }
         if (ok)
-                (void)shellvar_export(name, true); /* prefix assignments reach children */
-        free(value);
+                (void)shellvar_export(save->name, true);
         return ok;
 }
 
 static void env_save_restore(ENV_SAVE *save) {
         if (save->name == NULL)
                 return;
+        if (save->subscript != NULL) {
+                if (save->element_existed)
+                        (void)shellvar_array_set(save->name, save->subscript,
+                                                 save->old_element);
+                else
+                        (void)shellvar_array_unset(save->name, save->subscript);
+                free(save->subscript);
+                free(save->old_element);
+                save->subscript = NULL;
+                save->old_element = NULL;
+                return;
+        }
         if (save->was_set) {
                 if (save->old_value != NULL)
                         (void)shellvar_set(save->name, save->old_value);
@@ -6599,7 +6686,7 @@ static int run_builtin(char **argv, size_t argc) {
                                         shell_error("unset: %s: readonly variable", base);
                                         status = 1;
                                 } else {
-                                        (void)shellvar_array_unset(base, subscript);
+                                        (void)array_unset_element(base, subscript);
                                 }
                                 free(base);
                                 free(subscript);
@@ -7434,8 +7521,25 @@ static COMMAND_T *group_body(COMMAND_T *command) {
 
 typedef struct {
         char *text;
+        char *pattern;
         bool quoted;
 } COND_TOKEN_T;
+
+static void cond_pattern_word(const WORD_T *word, BUF *pattern) {
+        for (WE_T *element = word->elements; element != NULL; element = element->next) {
+                bool quoted = (element->flags & (WE_FLAGS)WE_F_QUOTED) != 0;
+                if (element->type == WE_LITERAL) {
+                        pattern_append(pattern, element->data.literal, quoted);
+                } else {
+                        WE_T single = *element;
+                        single.next = NULL;
+                        WORD_T whole = {.elements = &single, .flags = 0};
+                        char *value = render_word(&whole);
+                        pattern_append(pattern, value, quoted);
+                        free(value);
+                }
+        }
+}
 
 typedef struct {
         COND_TOKEN_T *tokens;
@@ -7459,9 +7563,14 @@ static int cond_tokenize(const char *expression, COND_TOKEN_T **out) {
                 if (t->type == TOK_NEWLINE)
                         continue;
                 char *text;
+                char *pattern;
                 bool quoted = false;
                 if (t->type == TOK_WORD) {
+                        BUF pat;
                         text = render_word(&t->data.word);
+                        buf_init(&pat);
+                        cond_pattern_word(&t->data.word, &pat);
+                        pattern = buf_steal(&pat);
                         for (const char *q = t->start; q < t->end; q++) {
                                 if (*q == '\'' || *q == '"' || *q == '\\') {
                                         quoted = true;
@@ -7470,12 +7579,14 @@ static int cond_tokenize(const char *expression, COND_TOKEN_T **out) {
                         }
                 } else {
                         text = shell_strndup(t->start, (size_t)(t->end - t->start));
+                        pattern = shell_strndup(t->start, (size_t)(t->end - t->start));
                 }
                 if (len == cap) {
                         cap *= 2;
                         list = mem_realloc(list, cap * sizeof(*list));
                 }
                 list[len].text = text;
+                list[len].pattern = pattern;
                 list[len].quoted = quoted;
                 len++;
         }
@@ -7527,17 +7638,12 @@ static bool cond_eval_binary(const COND_TOKEN_T *left, const COND_TOKEN_T *op,
         const char *o = op->text;
 
         if (strcmp(o, "==") == 0 || strcmp(o, "=") == 0 || strcmp(o, "!=") == 0) {
-                bool equal;
-                if (right->quoted) {
-                        equal = strcmp(left->text, right->text) == 0;
-                } else {
-                        int flags = 0;
+                int flags = 0;
 #ifdef FNM_EXTMATCH
-                        if (shop_extglob)
-                                flags |= FNM_EXTMATCH;
+                if (shop_extglob)
+                        flags |= FNM_EXTMATCH;
 #endif
-                        equal = fnmatch(right->text, left->text, flags) == 0;
-                }
+                bool equal = fnmatch(right->pattern, left->text, flags) == 0;
                 return o[0] == '!' ? !equal : equal;
         }
         if (strcmp(o, "=~") == 0) {
@@ -7619,8 +7725,10 @@ static bool cond_evaluate(const char *expression) {
         COND_PARSER parser = {.tokens = tokens, .count = (size_t)count, .pos = 0};
         bool result = cond_parse_or(&parser);
 
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < count; i++) {
                 free(tokens[i].text);
+                free(tokens[i].pattern);
+        }
         free(tokens);
         return result;
 }
