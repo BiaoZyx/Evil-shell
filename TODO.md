@@ -3,6 +3,23 @@
 > 愿景：一个兼容 POSIX sh、逐步对齐 bash，并带有现代交互体验（补全、autosuggestions、高亮、行编辑）的 shell。
 > 原则：每对齐一个功能，就同时对齐它对应的选项与测试。
 
+## 最近完成（本次会话）
+
+- [x] arena `stcheckpoint` / `strewind` 接入 REPL，每条命令后回收；作者新版分配器为非破坏式 rewind + block 复用
+- [x] lexer 性能：words 79.8 → 35.4 ns/token，mixed 68.0 → 28.1 ns/token，operators ≈10 ns/token（CPU 固定、5 轮中位数）
+- [x] 75 例差分语料，busybox ash / dash / yash 全部一致
+- [x] 数组核心（稀疏、负索引、`${a[@]}`、`${!a[@]}`、`a+=(...)`、`read -a`、`declare -a/-A`）
+- [x] `local` / `declare` / `typeset` 函数帧与动态作用域
+- [x] `[[ ... ]]`、`(( ))`、`for ((...))`、大括号展开、`$'...'`、模式替换
+- [x] 进程替换 `<(...)` / `>(...)`
+- [x] `read -n -N -d -t -u -p -s -a`
+- [x] `shopt` 框架与 `nullglob`、`failglob`、`dotglob`
+- [x] 多行提示符重绘、`PROMPT_COMMAND`、`$-` 含 `i`、提示符八进制转义
+- [x] 补全隐藏文件、`~` 路径、`+=` 赋值、数组下标算术、`[[ ]]` 逐字符模式
+- [x] `history`、`pushd/popd/dirs`、`bind -x`
+- [x] vim 模式：模式指示、`o`/`O`、操作符、计数、yank/paste、undo、visual
+- [x] `mapfile`/`readarray`、`printf -v`
+
 ## 优先级总览（从高到低）
 
 ### P0：先补齐原定于 bash 之前的 POSIX 项
@@ -17,13 +34,18 @@
 
 ### P1：bash 核心对齐
 
-- [ ] P1-1 扩展展开：`${x@Q}` 等 `@` 变换、`${x^^}`/`${x,,}`、`${!prefix*}`、切片/关联数组完整语义
+- [x] P1-1a 数组基础、`${x/pat/rep}`、`${x:off:len}`、`${!x}`、`${!a[@]}`
+- [ ] P1-1b `${x@Q}`、`${x^^}`、`${!prefix*}`、切片/关联数组完整语义
 - [ ] P1-2 `extglob`、`globstar`、`nocaseglob`、`lastpipe`
-- [ ] P1-3 进程替换 `<(...)` / `>(...)`
-- [ ] P1-4 `select`、`coproc`、`time`、`printf -v`、`mapfile`/`readarray`
-- [ ] P1-5 `pushd/popd/dirs`、`disown`、`history`、`complete`/`compgen`
-- [ ] P1-6 `shopt` 全量选项行为、选项冲突规则
-- [ ] P1-7 `$LINENO`、`$BASH_SOURCE` 等剩余特殊变量
+- [x] P1-3 进程替换 `<(...)` / `>(...)`
+- [x] P1-4a `printf -v`、`mapfile`/`readarray`
+- [ ] P1-4b `select`、`coproc`、`time`
+- [x] P1-5a `pushd/popd/dirs`、`history`
+- [ ] P1-5b `disown`、`complete`/`compgen`
+- [x] P1-6a `shopt` 框架、`-s/-u/-q/-p/-o`、`nullglob/failglob/dotglob`
+- [ ] P1-6b 全量选项行为与冲突规则
+- [x] P1-7a `$RANDOM`、`$SECONDS`、`$PIPESTATUS`
+- [ ] P1-7b `$LINENO`、`$BASH_SOURCE`
 
 ### P2：现代化交互打磨
 
@@ -180,11 +202,11 @@ src/Eviline/     行编辑/终端实验代码（待并入 REPL）
 
 - [x] `$? $! $# $0 $@ $* $1..$9 $$ $-`
 - [ ] `$@`/`$*` 在引号与非引号下的完整组合
-- [ ] `$0` 在脚本/`-c`/函数中的规则
+- [x] `$0` 在脚本/`-c`/函数中的规则
 
 ### 2.7 POSIX 测试与验收
 
-- [ ] 扩充差分语料到至少 150 个 POSIX 用例
+- [ ] 扩充差分语料到至少 150 个 POSIX 用例（当前 75，三方参考全过）
 - [x] 对 dash 与 busybox ash 同时差分
 - [ ] 逐节对照 POSIX 规范建立 checklist
 - [ ] 错误路径测试（语法错误、未找到命令、重定向失败、算术错误）
@@ -210,21 +232,24 @@ src/Eviline/     行编辑/终端实验代码（待并入 REPL）
 - [x] `(( ... ))` 算术命令、`for ((;;))`
 - [x] `local`、`declare`、`typeset`
 - [x] 大括号展开 `{a,b}`、`{1..3}`（含步长、零填充、嵌套）
-- [ ] 进程替换 `<(...)`、`>(...)`
+- [x] 进程替换 `<(...)`、`>(...)`
 - [x] `$'...'`、`$"..."` 引号形式
 - [x] 扩展参数展开 `${x/pat/rep}`、`${x//pat/rep}`、`${x:off:len}`、`${!x}`、`${!a[@]}`
-- [ ] 特殊变量：`$RANDOM`、`$SECONDS`、`$LINENO`、`$PIPESTATUS`、`$BASH_SOURCE`
+- [x] `$RANDOM`、`$SECONDS`、`$PIPESTATUS`
+- [ ] `$LINENO`、`$BASH_SOURCE`
 - [ ] `select`、`coproc`（AST 已有，执行器未实现）
-- [ ] `time`、`printf -v`
+- [x] `printf -v`
+- [ ] `time`
 - [x] `read` 扩展：`-a -p -n -N -t -d -u -s`
 - [x] `shopt` 框架与 `nullglob failglob dotglob`
 - [ ] `extglob globstar nocaseglob lastpipe`
 - [x] `set -o pipefail`
 - [ ] `set -o history`
 - [x] `source`
-- [ ] `mapfile`/`readarray`
+- [x] `mapfile`/`readarray`
 - [x] `fc`
-- [ ] `pushd/popd/dirs`、`disown`、`history`
+- [x] `pushd/popd/dirs`、`history`
+- [ ] `disown`
 - [ ] `complete` / `compgen` / 可编程补全
 - [ ] bash 风格别名与历史
 
@@ -243,9 +268,9 @@ src/Eviline/     行编辑/终端实验代码（待并入 REPL）
 - [x] REPL 行编辑（`src/lineedit.c`，尚未并入 Eviline）
 - [x] 光标移动、删除、历史浏览、多行编辑
 - [x] Emacs 默认键位、基础 vi 命令模式、`setopt vim` 扩展模式
-- [ ] 自定义键绑定
+- [x] 自定义键绑定（`bind -x` 控制键）
 - [x] 提示符渲染：`PS1`/`PS2`/`PS4` 展开（`\h \w \$` 等）
-- [ ] 提示符颜色、退出码、git 状态
+- [x] 提示符颜色、退出码、git 状态（经 PROMPT_COMMAND 与 PS1 展开）
 
 ### 4.2 补全
 
