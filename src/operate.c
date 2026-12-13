@@ -8360,9 +8360,11 @@ static int run_pipeline(COMMAND_T * command) {
                 }
         }
 
-        bool jc = job_control_on();
+        bool jc           = job_control_on();
+        bool lastpipe     = shop_lastpipe && !jc && count > 1;
+        size_t fork_count = lastpipe ? count - 1 : count;
         fflush(NULL);
-        for (size_t i = 0; i < count; i++) {
+        for (size_t i = 0; i < fork_count; i++) {
                 pids[i] = fork();
                 if (pids[i] == -1) {
                         shell_error("fork: %s", strerror(errno));
@@ -8392,14 +8394,15 @@ static int run_pipeline(COMMAND_T * command) {
         }
 
         for (size_t i = 0; i + 1 < count; i++) {
-                close(pipes[i][0]);
                 close(pipes[i][1]);
+                if (!lastpipe || i + 2 < count)
+                        close(pipes[i][0]);
         }
         if (jc) terminal_give(pids[0]);
         int pipeline_status = 0;
         bool stopped        = false;
-        int stage_statuses[128];
-        for (size_t i = 0; i < count; i++) {
+        int stage_statuses[128] = {0};
+        for (size_t i = 0; i < fork_count; i++) {
                 if (pids[i] <= 0) continue;
                 int stage_status;
                 if (jc) {
@@ -8433,6 +8436,22 @@ static int run_pipeline(COMMAND_T * command) {
                 stage_statuses[i] = stage_status;
                 if (stage_status != 0) pipeline_status = stage_status;
                 if (i + 1 == count) status = stage_status;
+        }
+        if (lastpipe) {
+                int saved_stdin = dup(STDIN_FILENO);
+                if (dup2(pipes[count - 2][0], STDIN_FILENO) == -1) {
+                        status = 1;
+                } else {
+                        status = evil_operate(stages[count - 1]);
+                }
+                close(pipes[count - 2][0]);
+                if (saved_stdin >= 0) {
+                        (void)dup2(saved_stdin, STDIN_FILENO);
+                        close(saved_stdin);
+                }
+                stage_statuses[count - 1] = status;
+                if (status != 0)
+                        pipeline_status = status;
         }
         set_pipestatus(stage_statuses, count);
         if (jc) {
@@ -8855,6 +8874,86 @@ static bool cond_evaluate(const char * expression) {
         return result;
 }
 
+static char *read_line_fd(int fd) {
+        BUF line;
+        char ch;
+        buf_init(&line);
+        for (;;) {
+                ssize_t count = read(fd, &ch, 1);
+                if (count == 0) {
+                        if (line.len == 0) { free(line.data); return NULL; }
+                        break;
+                }
+                if (count < 0) {
+                        if (errno == EINTR) continue;
+                        if (line.len == 0) { free(line.data); return NULL; }
+                        break;
+                }
+                if (ch == '\n') break;
+                buf_putc(&line, ch);
+        }
+        return buf_steal(&line);
+}
+
+static int run_select(COMMAND_T * command) {
+        struct select_cmd *select_cmd = command->body.select;
+        ARGV items = {0};
+        int status = 0;
+
+        if (select_cmd == NULL || select_cmd->body == NULL)
+                return 1;
+        if (select_cmd->map_list != NULL) {
+                for (WORD_LIST_T *word = select_cmd->map_list; word != NULL; word = word->next)
+                        expand_word_argv(&word->word, &items);
+        } else {
+                for (size_t i = 0; i < shell_positional_count; i++)
+                        argv_push(&items, shell_strdup(shell_positional[i]));
+        }
+
+        shell_loop_depth++;
+        for (;;) {
+                for (size_t i = 0; i < items.len; i++)
+                        fprintf(stderr, "%zu) %s\n", i + 1, items.items[i]);
+                const char *ps3 = shellvar_get("PS3");
+                fputs(ps3 == NULL ? "#? " : ps3, stderr);
+                fflush(stderr);
+
+                char *line = read_line_fd(STDIN_FILENO);
+                if (line == NULL)
+                        break;
+                if (line[0] == '\0') {
+                        free(line);
+                        continue;
+                }
+                char *end = NULL;
+                long choice = strtol(line, &end, 10);
+                if (end != line && *end == '\0' && choice >= 1 && (size_t)choice <= items.len)
+                        shell_setenv(select_cmd->var_name, items.items[choice - 1], 1);
+                else
+                        shell_setenv(select_cmd->var_name, line, 1);
+                free(line);
+
+                status = evil_operate(select_cmd->body);
+                if (shell_continue_requested) {
+                        if (--shell_continue_levels > 0)
+                                break;
+                        shell_continue_requested = false;
+                        shell_continue_levels = 1;
+                } else if (shell_break_requested) {
+                        if (--shell_break_levels > 0)
+                                break;
+                        shell_break_requested = false;
+                        shell_break_levels = 1;
+                        break;
+                } else if (shell_exit_requested || shell_return_requested) {
+                        break;
+                }
+        }
+        shell_loop_depth--;
+        argv_free(&items);
+        return status;
+}
+
 static int run_dispatch(COMMAND_T * command, bool * errexit_exempt) {
         if (command == NULL) return 0;
 
@@ -9046,8 +9145,7 @@ static int run_dispatch(COMMAND_T * command, bool * errexit_exempt) {
                 return status;
         }
         case CMD_SELECT:
-                shell_error("SELECT commands are not supported");
-                return 2;
+                return run_select(command);
         case CMD_COPROC:
                 shell_error("COPROC commands are not supported");
                 return 2;
