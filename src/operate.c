@@ -5316,35 +5316,85 @@ static int builtin_command(size_t argc, char ** argv) {
 }
 
 static int builtin_type(size_t argc, char ** argv) {
-        int status     = 0;
-        bool path_only = false;
-        size_t first   = 1;
-        if (argc > 1 && strcmp(argv[1], "-p") == 0) {
-                path_only = true;
-                first     = 2;
-        }
-        for (size_t i = first; i < argc; i++) {
-                if (builtin_name(argv[i])) {
-                        if (path_only) continue;
-                        printf("%s is a shell builtin\n", argv[i]);
-                } else if (function_find(argv[i]) != NULL) {
-                        if (path_only) continue;
-                        printf("%s is a function\n", argv[i]);
-                } else {
-                        char * path = find_in_path(argv[i]);
-                        if (path == NULL) {
-                                if (!path_only)
-                                        fprintf(stderr,
-                                                "type: %s: not found\n",
-                                                argv[i]);
-                                status = 1;
-                        } else {
-                                if (path_only)
-                                        printf("%s\n", path);
-                                else
-                                        printf("%s is %s\n", argv[i], path);
-                                free(path);
+        bool all          = false;
+        bool type_only    = false;
+        bool path_only    = false;
+        bool force_path   = false;
+        bool no_functions = false;
+        size_t first      = 1;
+
+        for (; first < argc; first++) {
+                const char * arg = argv[first];
+                if (arg[0] != '-' || arg[1] == '\0')
+                        break;
+                if (strcmp(arg, "--") == 0) { first++; break; }
+                for (const char * o = arg + 1; *o != '\0'; o++) {
+                        switch (*o) {
+                        case 'a': all = true; break;
+                        case 't': type_only = true; break;
+                        case 'p': path_only = true; break;
+                        case 'P': force_path = true; break;
+                        case 'f': no_functions = true; break;
+                        default:
+                                shell_error("type: invalid option -%c", *o);
+                                return 2;
                         }
+                }
+        }
+
+        int status = 0;
+        for (size_t i = first; i < argc; i++) {
+                const char * name = argv[i];
+                bool found = false;
+
+                if (!force_path) {
+                        const char * alias_value = alias_get(name);
+                        if (alias_value != NULL) {
+                                found = true;
+                                if (type_only)
+                                        puts("alias");
+                                else if (!path_only)
+                                        printf("%s is aliased to `%s'\n", name, alias_value);
+                                if (!all)
+                                        continue;
+                        }
+                        if (builtin_name(name)) {
+                                found = true;
+                                if (type_only)
+                                        puts("builtin");
+                                else if (!path_only)
+                                        printf("%s is a shell builtin\n", name);
+                                if (!all)
+                                        continue;
+                        }
+                        if (!no_functions && function_find(name) != NULL) {
+                                found = true;
+                                if (type_only)
+                                        puts("function");
+                                else if (!path_only)
+                                        printf("%s is a function\n", name);
+                                if (!all)
+                                        continue;
+                        }
+                }
+
+                char * path = find_in_path(name);
+                if (path != NULL) {
+                        found = true;
+                        if (type_only)
+                                puts("file");
+                        else if (path_only || force_path)
+                                puts(path);
+                        else
+                                printf("%s is %s\n", name, path);
+                        free(path);
+                }
+                if (!found) {
+                        status = 1;
+                        if (type_only)
+                                puts("");
+                        else if (!path_only)
+                                fprintf(stderr, "type: %s: not found\n", name);
                 }
         }
         return status;
@@ -5365,6 +5415,21 @@ static void hash_forget_all(void) {
                 free(hashed_commands->path);
                 free(hashed_commands);
                 hashed_commands = next;
+        }
+}
+
+static void hash_forget(const char * name) {
+        HASHED_COMMAND_T **link = &hashed_commands;
+        while (*link != NULL) {
+                if (strcmp((*link)->name, name) == 0) {
+                        HASHED_COMMAND_T *dead = *link;
+                        *link = dead->next;
+                        free(dead->name);
+                        free(dead->path);
+                        free(dead);
+                        return;
+                }
+                link = &(*link)->next;
         }
 }
 
@@ -5393,6 +5458,31 @@ static int builtin_hash(size_t argc, char ** argv) {
         }
         if (strcmp(argv[1], "-r") == 0) {
                 hash_forget_all();
+                return 0;
+        }
+        if (strcmp(argv[1], "-t") == 0) {
+                int status = 0;
+                for (size_t i = 2; i < argc; i++) {
+                        HASHED_COMMAND_T *entry = NULL;
+                        for (HASHED_COMMAND_T *e = hashed_commands; e != NULL; e = e->next)
+                                if (strcmp(e->name, argv[i]) == 0) { entry = e; break; }
+                        if (entry == NULL) {
+                                shell_error("hash: %s: not found", argv[i]);
+                                status = 1;
+                        } else {
+                                puts(entry->path);
+                        }
+                }
+                return status;
+        }
+        if (strcmp(argv[1], "-d") == 0) {
+                for (size_t i = 2; i < argc; i++)
+                        hash_forget(argv[i]);
+                return 0;
+        }
+        if (strcmp(argv[1], "-p") == 0) {
+                for (size_t i = 2; i + 1 < argc; i += 2)
+                        hash_remember(argv[i + 1], argv[i]);
                 return 0;
         }
         int status = 0;
