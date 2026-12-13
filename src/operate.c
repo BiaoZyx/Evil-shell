@@ -7743,13 +7743,59 @@ static void dirs_print(void) {
 }
 
 static int builtin_dirs(size_t argc, char ** argv) {
+        bool numbered = false;
+        bool one_per_line = false;
+        bool no_tilde = false;
+        bool clear = false;
+
+        for (size_t i = 1; i < argc; i++) {
+                if (argv[i][0] != '-' || argv[i][1] == '\0') {
+                        shell_error("dirs: invalid argument: %s", argv[i]);
+                        return 2;
+                }
+                for (const char * o = argv[i] + 1; *o != '\0'; o++) {
+                        switch (*o) {
+                        case 'c': clear = true; break;
+                        case 'v': numbered = true; one_per_line = true; break;
+                        case 'p': one_per_line = true; break;
+                        case 'l': no_tilde = true; break;
+                        default:
+                                shell_error("dirs: invalid option -%c", *o);
+                                return 2;
+                        }
+                }
+        }
         dir_stack_sync();
-        if (argc > 1 && strcmp(argv[1], "-c") == 0) {
-                while (dir_stack_count > 0) free(dir_stack[--dir_stack_count]);
+        if (clear) {
+                while (dir_stack_count > 0)
+                        free(dir_stack[--dir_stack_count]);
                 dir_stack_sync();
                 return 0;
         }
-        dirs_print();
+        const char * home = shellvar_get("HOME");
+        size_t home_len = no_tilde || home == NULL ? 0 : strlen(home);
+        for (size_t i = 0; i < dir_stack_count; i++) {
+                const char * dir = dir_stack[i];
+                BUF display;
+                buf_init(&display);
+                if (home_len > 0 && strncmp(dir, home, home_len) == 0) {
+                        buf_putc(&display, '~');
+                        buf_append(&display, dir + home_len);
+                } else {
+                        buf_append(&display, dir);
+                }
+                if (numbered)
+                        printf("%2zu  %s\n", i, display.data);
+                else if (one_per_line)
+                        printf("%s\n", display.data);
+                else {
+                        if (i != 0) putchar(' ');
+                        fputs(display.data, stdout);
+                }
+                free(display.data);
+        }
+        if (!one_per_line)
+                putchar('\n');
         return 0;
 }
 
