@@ -2634,7 +2634,40 @@ static int casefold_compare(const void *left, const void *right) {
 }
 
 /* Case-insensitive glob walk (used when nocaseglob is set). */
-static void glob_casefold(const char *pattern, ARGV *out) {
+static void collect_entries(const char *prefix, ARGV *out, bool directories_only,
+                           int depth) {
+        if (depth > 32)
+                return;
+        DIR *dir = opendir(prefix[0] == '\0' ? "." : prefix);
+        if (dir == NULL)
+                return;
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL) {
+                if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+                        continue;
+                if (entry->d_name[0] == '.' && !shop_dotglob)
+                        continue;
+                BUF path;
+                buf_init(&path);
+                buf_append(&path, prefix);
+                if (path.len > 0 && path.data[path.len - 1] != '/')
+                        buf_putc(&path, '/');
+                buf_append(&path, entry->d_name);
+                char *full = buf_steal(&path);
+                struct stat info;
+                if (lstat(full, &info) == 0) {
+                        bool is_dir = S_ISDIR(info.st_mode) && !S_ISLNK(info.st_mode);
+                        if (!directories_only || is_dir)
+                                argv_push(out, shell_strdup(full));
+                        if (is_dir)
+                                collect_entries(full, out, directories_only, depth + 1);
+                }
+                free(full);
+        }
+        closedir(dir);
+}
+
+static void glob_extended(const char *pattern, ARGV *out) {
         ARGV current = {0};
         bool absolute = pattern[0] == '/';
         bool trailing_slash =
@@ -2656,6 +2689,26 @@ static void glob_casefold(const char *pattern, ARGV *out) {
                 if (part_len > 0) {
                         char *part = shell_strndup(p, part_len);
                         ARGV next = {0};
+                        bool is_last = true;
+                        for (const char *q = end; *q != '\0'; q++) {
+                                if (*q != '/') { is_last = false; break; }
+                        }
+                        if (shop_globstar && strcmp(part, "**") == 0) {
+                                for (size_t i = 0; i < current.len; i++) {
+                                        if (is_last) {
+                                                collect_entries(current.items[i], &next, false, 0);
+                                        } else {
+                                                argv_push(&next, shell_strdup(current.items[i]));
+                                                collect_entries(current.items[i], &next, true, 0);
+                                        }
+                                }
+                                argv_free(&current);
+                                current = next;
+                                free(part);
+                                p = end;
+                                while (*p == '/') p++;
+                                continue;
+                        }
                         bool has_meta = strpbrk(part, "*?[") != NULL;
                         for (size_t i = 0; i < current.len; i++) {
                                 const char *prefix = current.items[i];
@@ -2672,7 +2725,8 @@ static void glob_casefold(const char *pattern, ARGV *out) {
                                                         continue;
                                                 int flags = 0;
 #ifdef FNM_CASEFOLD
-                                                flags |= FNM_CASEFOLD;
+                                                if (shop_nocaseglob)
+                                                        flags |= FNM_CASEFOLD;
 #endif
 #ifdef FNM_PERIOD
                                                 if (!shop_dotglob)
@@ -3131,9 +3185,9 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                                        ? owned_pattern
                                        : fields.values[i];
                 if (!opt_noglob && pat != NULL && pattern_has_meta(pat)) {
-                        if (shop_nocaseglob) {
+                        if (shop_nocaseglob || shop_globstar) {
                                 ARGV matched = {0};
-                                glob_casefold(pat, &matched);
+                                glob_extended(pat, &matched);
                                 if (matched.len > 0) {
                                         for (size_t j = 0; j < matched.len; j++)
                                                 argv_push(argv, matched.items[j]);
