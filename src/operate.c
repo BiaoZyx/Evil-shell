@@ -1195,6 +1195,8 @@ static bool eval_arithmetic(const char * expression, long long * result) {
 }
 
 static bool arithmetic_value(const char * expression, long long * result) {
+        if (strpbrk(expression, "$`") == NULL)
+                return eval_arithmetic(expression, result);
         STAREA_T * arena = stnew();
         TOKEN_T ctx[5];
         INPUT input = {.source = expression,
@@ -8102,7 +8104,6 @@ static int run_simple(COMMAND_T * command) {
         if (simple == NULL) return 0;
         if (opt_noexec) return 0;
         expansion_failed = false;
-        memset(saved_env, 0, sizeof(saved_env));
         capture_count       = 0;
         last_capture_status = 0;
 
