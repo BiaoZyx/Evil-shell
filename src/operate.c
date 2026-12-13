@@ -3589,6 +3589,31 @@ static int builtin_printf(size_t argc, char **argv) {
                                 spec[si++] = 'c'; spec[si] = '\0';
                                 printf(spec, argument != NULL && argument[0] != '\0' ? argument[0] : 0);
                                 break;
+                        case 'q': {
+                                const char *text = argument == NULL ? "" : argument;
+                                bool safe = text[0] != '\0';
+                                for (const char *q = text; *q != '\0'; q++) {
+                                        if (!((*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z')
+                                              || (*q >= '0' && *q <= '9') || *q == '_'
+                                              || *q == '.' || *q == '/' || *q == '-')) {
+                                                safe = false;
+                                                break;
+                                        }
+                                }
+                                if (safe) {
+                                        fputs(text, stdout);
+                                } else {
+                                        putchar('\'');
+                                        for (const char *q = text; *q != '\0'; q++) {
+                                                if (*q == '\'')
+                                                        fputs("'\\''", stdout);
+                                                else
+                                                        putchar(*q);
+                                        }
+                                        putchar('\'');
+                                }
+                                break;
+                        }
                         case 'd': case 'i': {
                                 long long value = 0;
                                 if (argument != NULL && argument[0] != '\0') {
@@ -4662,7 +4687,7 @@ static const char *const shell_builtin_names[] = {
     "wait",   "command", "type", "umask", "kill", "times", "ulimit",
     "readonly", "getopts", "jobs", "fg", "bg", "setopt", "unsetopt",
     "alias", "unalias", "hash", "fc", "builtin", "local", "declare", "typeset",
-    "shopt",
+    "shopt", "let", "source",
 };
 
 static int builtin_alias(size_t argc, char **argv) {
@@ -6172,6 +6197,18 @@ static int run_builtin(char **argv, size_t argc) {
                 return builtin_wait(argc, argv);
         if (strcmp(name, "command") == 0)
                 return builtin_command(argc, argv);
+        if (strcmp(name, "let") == 0) {
+                long long value = 0;
+                for (size_t i = 1; i < argc; i++) {
+                        if (!arithmetic_value(argv[i], &value)) {
+                                shell_error("let: %s: arithmetic syntax error", argv[i]);
+                                return 1;
+                        }
+                }
+                return value == 0 ? 1 : 0;
+        }
+        if (strcmp(name, "source") == 0)
+                return builtin_dot(argc, argv);
         if (strcmp(name, "builtin") == 0) {
                 if (argc < 2)
                         return 0;
