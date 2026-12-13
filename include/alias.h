@@ -4,10 +4,10 @@
 
 #include "evilgeneral.h"
 
-bool alias_set(const char *name, const char *value);
-const char *nullable alias_get(const char *name);
-bool alias_remove(const char *name);
+bool alias_set(const char * name, const char * value);
+const char * nullable alias_get(const char * name);
+bool alias_remove(const char * name);
 void alias_clear(void);
-const char *nullable alias_next_name(const char *previous);
+const char * nullable alias_next_name(const char * previous);
 
 #endif /* SH_ALIAS_H */

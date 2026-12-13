@@ -9,18 +9,12 @@
 enum { H1, H2, H3, H4, CONT, INV };
 
 static int byte_kind(uint8_t b) {
-        if (b <= 0x7F)
-                return H1;
-        if (b <= 0xBF)
-                return CONT;
-        if (b <= 0xC1)
-                return INV; // 0xC0-0xC1: overlong 2-byte header
-        if (b <= 0xDF)
-                return H2;
-        if (b <= 0xEF)
-                return H3;
-        if (b <= 0xF4)
-                return H4;
+        if (b <= 0x7F) return H1;
+        if (b <= 0xBF) return CONT;
+        if (b <= 0xC1) return INV; // 0xC0-0xC1: overlong 2-byte header
+        if (b <= 0xDF) return H2;
+        if (b <= 0xEF) return H3;
+        if (b <= 0xF4) return H4;
         return INV; // 0xF5-0xFF: invalid
 }
 
@@ -31,13 +25,13 @@ static int32_t decode_seq(const uint8_t * s, int n) {
                 cp = ((s[0] & 0x1F) << 6) | (s[1] & 0x3F);
                 return (cp >= 0x80) ? cp : -1;
         case 3:
-                cp = ((s[0] & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
-                if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))
-                        return -1;
+                cp = ((s[0] & 0x0F) << 12) | ((s[1] & 0x3F) << 6) |
+                     (s[2] & 0x3F);
+                if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return -1;
                 return cp;
         case 4:
-                cp = ((s[0] & 0x07) << 18) | ((s[1] & 0x3F) << 12) | ((s[2] & 0x3F) << 6)
-                     | (s[3] & 0x3F);
+                cp = ((s[0] & 0x07) << 18) | ((s[1] & 0x3F) << 12) |
+                     ((s[2] & 0x3F) << 6) | (s[3] & 0x3F);
                 return (cp >= 0x10000 && cp <= 0x10FFFF) ? cp : -1;
         default:
                 return -1;
@@ -149,12 +143,9 @@ int main(int argc, char ** argv) {
                 printf("\n");
         }
 
-        if (seqlen)
-                printf("-- eof partial_seq %d\n", seqlen);
+        if (seqlen) printf("-- eof partial_seq %d\n", seqlen);
 
-        if (tty)
-                tcsetattr(STDIN_FILENO, TCSANOW, tty);
-        if (fp != stdin)
-                fclose(fp);
+        if (tty) tcsetattr(STDIN_FILENO, TCSANOW, tty);
+        if (fp != stdin) fclose(fp);
         return 0;
 }

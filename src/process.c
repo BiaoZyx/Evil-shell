@@ -22,8 +22,7 @@ static PROC_T * nonnull s_proc_alloc(pid_t pid, const char * nonnull name) {
         proc->dumped_core = false;
 
         size_t nlen = strlen(name);
-        if (nlen >= sizeof(proc->name))
-                nlen = sizeof(proc->name) - 1;
+        if (nlen >= sizeof(proc->name)) nlen = sizeof(proc->name) - 1;
         memcpy(proc->name, name, nlen);
         proc->name[nlen] = '\0';
 
@@ -54,8 +53,7 @@ void proc_table_destroy(PROC_TABLE_T * nonnull table) {
         HASH_ENTRY_T * entry = table->live.tab->head;
 
         while (entry != NULL) {
-                if (entry->value != NULL)
-                        xfree(entry->value);
+                if (entry->value != NULL) xfree(entry->value);
                 entry = entry->entry_next;
         }
         hash_destroy(table->live.tab, NULL);
@@ -79,8 +77,7 @@ PROC_CREATE_RESULT_T proc_create(PROC_TABLE_T * nonnull table,
                                  const PROC_CREATE_ATTR_T * nonnull attr) {
         sigset_t oldmask;
 
-        if (sh_signal_block_child(&oldmask) != SUCCESS)
-                return PROC_CREATE_FAIL;
+        if (sh_signal_block_child(&oldmask) != SUCCESS) return PROC_CREATE_FAIL;
 
         pid_t pid = fork();
 
@@ -113,8 +110,7 @@ PROC_CREATE_RESULT_T proc_create(PROC_TABLE_T * nonnull table,
 }
 
 bool proc_reap_pending(PROC_TABLE_T * nonnull table) {
-        if (!sh_signal_is_pending(SIGCHLD))
-                return false;
+        if (!sh_signal_is_pending(SIGCHLD)) return false;
 
         (void)sh_signal_take_pending(SIGCHLD);
 
@@ -122,14 +118,13 @@ bool proc_reap_pending(PROC_TABLE_T * nonnull table) {
         int status;
         pid_t pid;
 
-        while ((pid = waitpid(-1, &status, WNOHANG | WUNTRACED | WCONTINUED))
-               > 0) {
+        while ((pid = waitpid(-1, &status, WNOHANG | WUNTRACED | WCONTINUED)) >
+               0) {
                 uint64_t h = (uint64_t)pid;
-                PROC_T * proc
-                    = hash_get_with_hash(table->live.tab, &pid, sizeof(pid), h);
+                PROC_T * proc =
+                    hash_get_with_hash(table->live.tab, &pid, sizeof(pid), h);
 
-                if (proc == NULL)
-                        continue;
+                if (proc == NULL) continue;
 
                 if (WIFEXITED(status)) {
                         proc->state       = PROC_STATE_EXITED;

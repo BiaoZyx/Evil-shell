@@ -25,8 +25,8 @@ typedef enum option_id {
 
 bool option_get(OPTION_ID id);
 void option_set(OPTION_ID id, bool value);
-const char *option_name(OPTION_ID id);
-bool option_by_name(const char *name, OPTION_ID *out);
+const char * option_name(OPTION_ID id);
+bool option_by_name(const char * name, OPTION_ID * out);
 void option_print(bool enabled_only);
 
 #endif /* SH_OPTIONS_H */

@@ -54,13 +54,15 @@ typedef enum proc_create_result {
         PROC_CREATE_FAIL,
 } PROC_CREATE_RESULT_T;
 
-typedef void (*PROC_DEAD_CONSUMER_T)(const PROC_T * nonnull proc, void * nullable arg);
+typedef void (*PROC_DEAD_CONSUMER_T)(const PROC_T * nonnull proc,
+                                     void * nullable arg);
 
 void proc_table_init(PROC_TABLE_T * nonnull table);
 void proc_table_destroy(PROC_TABLE_T * nonnull table);
 
 nodiscard PROC_CREATE_RESULT_T
-proc_create(PROC_TABLE_T * nonnull table, const PROC_CREATE_ATTR_T * nonnull attr);
+proc_create(PROC_TABLE_T * nonnull table,
+            const PROC_CREATE_ATTR_T * nonnull attr);
 
 nodiscard bool proc_reap_pending(PROC_TABLE_T * nonnull table);
 

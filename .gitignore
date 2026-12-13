@@ -2,6 +2,9 @@
 *.md
 !TODO.md
 
+# Backup files
+*.bak.*
+
 # Build artifacts
 *.o
 *.a

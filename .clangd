@@ -1,0 +1,12 @@
+CompileFlags:
+  CompilationDatabase: none
+  Add:
+    - -std=c23
+    - -I/home/xue/Project/other_git/Evil-Shell
+    - -I/home/xue/Project/other_git/Evil-Shell/include
+    - -I/home/xue/Project/other_git/Evil-Shell/src
+    - -I/home/xue/Project/other_git/Evil-Shell/libs
+    - -I/home/xue/Project/other_git/Evil-Shell/build
+    - -I/home/xue/Project/other_git/Evil-Shell/scripts
+    - -I/home/xue/Project/other_git/Evil-Shell/tests
+    - -I/home/xue/Project/other_git/Evil-Shell/utils

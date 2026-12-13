@@ -195,15 +195,15 @@ nodiscard VAR_T * nullable var_scope_set(VAR_SCOPE_T * nonnull start,
                                          VAR_VALUE_T * nullable value,
                                          BITMASK32_T flags,
                                          BITMASK32_T create_attr,
-                                         VAR_VALUE_T * nullable
-                                             * nullable old_out);
+                                         VAR_VALUE_T * nullable *
+                                             nullable old_out);
 nodiscard VAR_T * nullable var_scope_set_in(VAR_SCOPE_T * nonnull scope,
                                             const char * nonnull name,
                                             VAR_VALUE_T * nullable value,
                                             BITMASK32_T flags,
                                             BITMASK32_T create_attr,
-                                            VAR_VALUE_T * nullable
-                                                * nullable old_out);
+                                            VAR_VALUE_T * nullable *
+                                                nullable old_out);
 SUCCESS_T var_scope_delete(VAR_SCOPE_T * nonnull start,
                            const char * nonnull name);
 SUCCESS_T var_scope_delete_in(VAR_SCOPE_T * nonnull scope,

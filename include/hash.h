@@ -89,11 +89,12 @@ bool hash_delete(HASHTAB_T * nonnull table,
                  const void * nonnull key,
                  size_t keylen,
                  void (*nullable value_destroy)(void * nullable value));
-bool hash_delete_with_hash(HASHTAB_T * nonnull table,
-                           const void * nonnull key,
-                           size_t keylen,
-                           uint64_t hash,
-                           void (*nullable value_destroy)(void * nullable value));
+bool hash_delete_with_hash(
+    HASHTAB_T * nonnull table,
+    const void * nonnull key,
+    size_t keylen,
+    uint64_t hash,
+    void (*nullable value_destroy)(void * nullable value));
 
 nodiscard HASH_ENTRY_T * nullable hash_next(HASH_ENTRY_T * nonnull entry);
 

@@ -18,7 +18,8 @@ typedef struct stblock_str {
 
 typedef struct starea_str {
         STBLOCK_T * nonnull blocks;
-        STBLOCK_T * nonnull lastblock; // 在stnew()和stflush()时设为blocks的值(第一个块)
+        STBLOCK_T * nonnull
+            lastblock; // 在stnew()和stflush()时设为blocks的值(第一个块)
         size_t flush_size;
 } STAREA_T;
 
@@ -35,22 +36,24 @@ void stdestroy(STAREA_T * nonnull area);
 nodiscard void * nonnull stalloc(STAREA_T * nonnull area, size_t size);
 nodiscard void * nullable stgrow(STAREA_T * nonnull area, size_t size);
 void stflush(STAREA_T * nonnull area);
-nodiscard void * nonnull stalignalloc(STAREA_T * nonnull area, size_t size, uint8_t align);
+nodiscard void * nonnull stalignalloc(STAREA_T * nonnull area,
+                                      size_t size,
+                                      uint8_t align);
 nodiscard STCHECKPOINT_T stcheckpoint(STAREA_T * nonnull area);
 void strewind(STAREA_T * nonnull area, STCHECKPOINT_T cp);
 
-nodiscard static always_inline void * nonnull
-__attribute__((assume_aligned(2))) stalloc2(STAREA_T * nonnull area, size_t size) {
+nodiscard static always_inline void * nonnull __attribute__((assume_aligned(2)))
+stalloc2(STAREA_T * nonnull area, size_t size) {
         return stalignalloc(area, size, 2);
 }
 
-nodiscard static always_inline void * nonnull
-__attribute__((assume_aligned(4))) stalloc4(STAREA_T * nonnull area, size_t size) {
+nodiscard static always_inline void * nonnull __attribute__((assume_aligned(4)))
+stalloc4(STAREA_T * nonnull area, size_t size) {
         return stalignalloc(area, size, 4);
 }
 
-nodiscard static always_inline void * nonnull
-__attribute__((assume_aligned(8))) stalloc8(STAREA_T * nonnull area, size_t size) {
+nodiscard static always_inline void * nonnull __attribute__((assume_aligned(8)))
+stalloc8(STAREA_T * nonnull area, size_t size) {
         return stalignalloc(area, size, 8);
 }
 

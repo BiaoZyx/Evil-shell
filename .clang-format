@@ -4,11 +4,11 @@ ColumnLimit: 80
 IndentWidth: 8
 
 # 二元逻辑运算符（&&、||）换行时放在行首
-BreakBeforeBinaryOperators: All
+# BreakBeforeBinaryOperators: All
 
-# 禁止短 if/while/for 单行
-AllowShortIfStatementsOnASingleLine: false
-AllowShortLoopsOnASingleLine: false
+# 允许短 if/while/for 单行
+AllowShortIfStatementsOnASingleLine: true
+AllowShortLoopsOnASingleLine: true
 
 # 函数调用参数换行：每个参数独占一行（不紧凑打包）
 BinPackArguments: false

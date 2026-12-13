@@ -28,16 +28,16 @@ typedef uint64_t BITMASK64_T;
 #define FLAG_ENABLE(var, mask)                                                 \
         do {                                                                   \
                 _Pragma("clang diagnostic push") _Pragma(                      \
-                    "clang diagnostic ignored \"-Wenum-conversion\"")(var)     \
-                    |= (mask);                                                 \
+                    "clang diagnostic ignored \"-Wenum-conversion\"")(var) |=  \
+                    (mask);                                                    \
                 _Pragma("clang diagnostic pop")                                \
         } while (0)
 
 #define FLAG_DISABLE(var, mask)                                                \
         do {                                                                   \
                 _Pragma("clang diagnostic push") _Pragma(                      \
-                    "clang diagnostic ignored \"-Wenum-conversion\"")(var)     \
-                    &= ~(mask);                                                \
+                    "clang diagnostic ignored \"-Wenum-conversion\"")(var) &=  \
+                    ~(mask);                                                   \
                 _Pragma("clang diagnostic pop")                                \
         } while (0)
 
@@ -63,16 +63,15 @@ always_inline int STREQ(const char * nonnull a, const char * nonnull b) {
 
 always_inline int
 STRNEQ(const char * nonnull a, const char * nonnull b, size_t n) {
-        return ((n == 0) || (n == 1 && a[0] == b[0])
-                || (a[0] == b[0] && strncmp(a, b, n)));
+        return ((n == 0) || (n == 1 && a[0] == b[0]) ||
+                (a[0] == b[0] && strncmp(a, b, n)));
 }
 
 #define STRLEN(s)                                                              \
         (((s) && (s)[0]) ? ((s)[1] ? ((s)[2] ? strlen(s) : 2) : 1) : 0)
 #define FREE(s)                                                                \
         do {                                                                   \
-                if (s)                                                         \
-                        free(s);                                               \
+                if (s) free(s);                                                \
         } while (0)
 
 #endif /* SH_EVILGENERAL_H */

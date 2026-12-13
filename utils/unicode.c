@@ -3,7 +3,12 @@
 #include <termios.h>
 #include <unistd.h>
 
-typedef enum { STATE_IDLE, STATE_WAIT_2ND, STATE_WAIT_3RD, STATE_WAIT_4TH } Utf8State;
+typedef enum {
+        STATE_IDLE,
+        STATE_WAIT_2ND,
+        STATE_WAIT_3RD,
+        STATE_WAIT_4TH
+} Utf8State;
 
 int utf8_parse(uint8_t buf, Utf8State * state, uint32_t * unicode) {
         static uint32_t temp_code;
@@ -36,22 +41,19 @@ int utf8_parse(uint8_t buf, Utf8State * state, uint32_t * unicode) {
                 }
 
         case STATE_WAIT_2ND:
-                if ((buf & 0xC0) != 0x80)
-                        return -1;
+                if ((buf & 0xC0) != 0x80) return -1;
                 *unicode = temp_code | (buf & 0x3F);
                 *state   = STATE_IDLE;
                 return 2;
 
         case STATE_WAIT_3RD:
-                if ((buf & 0xC0) != 0x80)
-                        return -1;
+                if ((buf & 0xC0) != 0x80) return -1;
                 temp_code |= (buf & 0x3F) << 6;
                 *state = STATE_WAIT_2ND;
                 return 0;
 
         case STATE_WAIT_4TH:
-                if ((buf & 0xC0) != 0x80)
-                        return -1;
+                if ((buf & 0xC0) != 0x80) return -1;
                 temp_code |= (buf & 0x3F) << 12;
                 *state = STATE_WAIT_3RD;
                 return 0;
@@ -80,7 +82,9 @@ int main() {
                 ret = utf8_parse(buf, &state, &unicode);
                 switch (ret) {
                 case 1:
-                        printf("ASCII ：%c（Unicode: U+%04X）\n", (char)unicode, unicode);
+                        printf("ASCII ：%c（Unicode: U+%04X）\n",
+                               (char)unicode,
+                               unicode);
                         break;
                 case 2:
                         printf("Unicode (UTF-8）：U+%04X\n", unicode);
