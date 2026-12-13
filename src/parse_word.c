@@ -520,7 +520,28 @@ parse_word_mode(INPUT *nonnull in, TOKEN_T *nonnull ctx, STAREA_T *nonnull st, i
                         p = interior_end;
                 }
 
-                if (have_subscript || substring) {
+                bool patsubst = false;
+                if (!have_subscript && !substring && p < interior_end && *p == '/') {
+                        p++;
+                        bool global = false;
+                        if (p < interior_end && *p == '/') {
+                                global = true;
+                                p++;
+                        }
+                        we->sub_op = V_PATSUBST;
+                        we->data.var_word.name = *wname;
+                        WORD_LIST_T *node = stalloc(st, sizeof(WORD_LIST_T));
+                        memset(node, 0, sizeof(*node));
+                        node->word.elements = we_literal(
+                            st, p, (size_t)(interior_end - p));
+                        we->data.var_word.words = node;
+                        if (global)
+                                we->flags |= (WE_FLAGS)WE_F_PARAM_LONG;
+                        patsubst = true;
+                        p = interior_end;
+                }
+
+                if (have_subscript || substring || patsubst) {
                         /* stored in the union above */
                 } else if (p < interior_end) {
                         bool colon = false;

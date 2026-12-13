@@ -938,6 +938,7 @@ char * nullable evil_readline(const char * nonnull prompt) {
                 }
                 if (ch == '\r' || ch == '\n') {
                         edit.pos = edit.len;
+                        render(prompt, &edit, NULL, false, 0); /* drop the grey suggestion */
                         putchar('\n');
                         fflush(stdout);
                         raw_leave(&terminal);

@@ -292,8 +292,11 @@ static int next_job_id = 1;
 static pid_t shell_pgid;
 static int job_terminal = -1;
 static bool job_control_active;
+static bool job_handoff_suppressed;
 
-static bool job_control_on(void) { return job_control_active && opt_monitor; }
+static bool job_control_on(void) {
+        return job_control_active && opt_monitor && !job_handoff_suppressed;
+}
 
 void evil_shell_init_interactive(void) {
         if (job_terminal != -1 || !isatty(STDIN_FILENO))
@@ -533,6 +536,74 @@ static bool glob_match(const char *pattern, const char *text, size_t len) {
         return matched;
 }
 
+static char *pattern_substitute(const char *value, const char *pattern,
+                                const char *replacement, bool global) {
+        size_t len = strlen(value);
+        BUF out;
+        bool anchor_start = pattern[0] == '#';
+        bool anchor_end = !anchor_start && pattern[0] == '%';
+        const char *pat = (anchor_start || anchor_end) ? pattern + 1 : pattern;
+
+        buf_init(&out);
+        if (anchor_start) {
+                size_t best = SIZE_MAX;
+                for (size_t end = len + 1; end-- > 0;) {
+                        char *piece = shell_strndup(value, end);
+                        bool matched = fnmatch(pat, piece, 0) == 0;
+                        free(piece);
+                        if (matched) { best = end; break; }
+                }
+                if (best != SIZE_MAX) {
+                        buf_append(&out, replacement);
+                        buf_append(&out, value + best);
+                } else {
+                        buf_append(&out, value);
+                }
+                return buf_steal(&out);
+        }
+        if (anchor_end) {
+                size_t best = SIZE_MAX;
+                for (size_t start = 0; start <= len; start++) {
+                        if (fnmatch(pat, value + start, 0) == 0) { best = start; break; }
+                }
+                if (best != SIZE_MAX) {
+                        buf_append_n(&out, value, best);
+                        buf_append(&out, replacement);
+                } else {
+                        buf_append(&out, value);
+                }
+                return buf_steal(&out);
+        }
+        size_t pos = 0;
+        while (pos < len) {
+                size_t match = SIZE_MAX;
+                for (size_t end = len + 1; end-- > pos;) {
+                        char *piece = shell_strndup(value + pos, end - pos);
+                        bool matched = fnmatch(pat, piece, 0) == 0;
+                        free(piece);
+                        if (matched) { match = end; break; }
+                }
+                if (match == SIZE_MAX) {
+                        buf_putc(&out, value[pos]);
+                        pos++;
+                        continue;
+                }
+                buf_append(&out, replacement);
+                if (match == pos) {
+                        if (pos < len)
+                                buf_putc(&out, value[pos]);
+                        pos++;
+                } else {
+                        pos = match;
+                }
+                if (!global) {
+                        buf_append(&out, value + pos);
+                        pos = len;
+                }
+        }
+        return buf_steal(&out);
+}
+
 static char *remove_prefix(const char *value, const char *pattern, bool longest) {
         size_t len = strlen(value);
 
@@ -569,6 +640,7 @@ static char *remove_suffix(const char *value, const char *pattern, bool longest)
 
 static char *render_word(const WORD_T *word);
 static char *render_word_list(WORD_LIST_T *words);
+static char *expand_text(const char *text);
 
 static char *capture_command(COMMAND_T *command) {
         int pipe_fds[2];
@@ -594,6 +666,7 @@ static char *capture_command(COMMAND_T *command) {
         }
         if (pid == 0) {
                 int status;
+                job_handoff_suppressed = true;
                 traps_reset_in_child();
                 close(pipe_fds[0]);
                 if (dup2(pipe_fds[1], STDOUT_FILENO) == -1)
@@ -1223,6 +1296,30 @@ static char *render_word(const WORD_T *word) {
                                 free(subscript);
                                 break;
                         }
+                        case V_PATSUBST: {
+                                if (value == NULL)
+                                        break;
+                                char *raw = render_word_list(element->data.var_word.words);
+                                char *expanded = expand_text(raw);
+                                char *slash = NULL;
+                                for (char *q = expanded; *q != '\0'; q++) {
+                                        if (*q == '\\' && q[1] != '\0') { q++; continue; }
+                                        if (*q == '/') { slash = q; break; }
+                                }
+                                char *pat = slash == NULL
+                                                ? shell_strdup(expanded)
+                                                : shell_strndup(expanded, (size_t)(slash - expanded));
+                                const char *rep = slash == NULL ? "" : slash + 1;
+                                char *result = pattern_substitute(
+                                    value, pat, rep,
+                                    (element->flags & (WE_FLAGS)WE_F_PARAM_LONG) != 0);
+                                buf_append(&out, result);
+                                free(result);
+                                free(pat);
+                                free(expanded);
+                                free(raw);
+                                break;
+                        }
                         case V_SUBSTR: {
                                 const char *offset_text =
                                     element->data.var_pair.a == NULL
@@ -1339,6 +1436,36 @@ static char *render_word_list(WORD_LIST_T *words) {
                 free(text);
         }
         return buf_steal(&out);
+}
+
+static char *expand_text(const char *text) {
+        STAREA_T *arena = stnew();
+        TOKEN_T ctx[5];
+        INPUT input = {.source = text, .cursor = text, .end = text + strlen(text)};
+        char *result;
+
+        memset(ctx, 0, sizeof(ctx));
+        WORD_T *word = parse_arith_word(&input, arena);
+        result = word == NULL ? shell_strdup(text) : render_word(word);
+        stdestroy(arena);
+        return result;
+}
+
+static bool arith_words(WORD_LIST_T *words, long long *result) {
+        BUF expression;
+        bool ok;
+
+        buf_init(&expression);
+        for (WORD_LIST_T *word = words; word != NULL; word = word->next) {
+                char *text = render_word(&word->word);
+                if (expression.len > 0)
+                        buf_putc(&expression, ' ');
+                buf_append(&expression, text);
+                free(text);
+        }
+        ok = arithmetic_value(expression.data, result);
+        free(expression.data);
+        return ok;
 }
 
 /* ── word expansion with POSIX field splitting ── */
@@ -2798,6 +2925,7 @@ static int run_external(char **argv) {
                 return 1;
         }
         if (pid == 0) {
+                job_handoff_suppressed = true;
                 if (jc)
                         (void)setpgid(0, 0);
                 traps_reset_in_child();
@@ -6408,6 +6536,7 @@ static int run_pipeline(COMMAND_T *command) {
                         continue;
                 }
                 if (pids[i] == 0) {
+                        job_handoff_suppressed = true;
                         if (jc)
                                 (void)setpgid(0, i == 0 ? 0 : pids[0]);
                         traps_reset_in_child();
@@ -6904,6 +7033,7 @@ static int run_dispatch(COMMAND_T *command, bool *errexit_exempt) {
                                 return 1;
                         }
                         if (pid == 0) {
+                                job_handoff_suppressed = true;
                                 if (jc)
                                         (void)setpgid(0, 0);
                                 traps_reset_in_child();
@@ -6966,6 +7096,7 @@ static int run_dispatch(COMMAND_T *command, bool *errexit_exempt) {
                         return 1;
                 }
                 if (pid == 0) {
+                        job_handoff_suppressed = true;
                         if (jc)
                                 (void)setpgid(0, 0);
                         traps_reset_in_child();
@@ -7011,9 +7142,43 @@ static int run_dispatch(COMMAND_T *command, bool *errexit_exempt) {
                         return 1;
                 return cond_evaluate(cond->expression) ? 0 : 1;
         }
-        case CMD_ARITH_FOR:
-                shell_error("arithmetic FOR loops are not supported");
-                return 2;
+        case CMD_ARITH_FOR: {
+                struct for_arith_cmd *loop = command->body.for_arith;
+                long long value = 0;
+                int status = 0;
+                if (loop == NULL)
+                        return 1;
+                if (loop->init != NULL && !arith_words(loop->init, &value))
+                        return 2;
+                shell_loop_depth++;
+                for (;;) {
+                        if (loop->test != NULL) {
+                                if (!arith_words(loop->test, &value))
+                                        break;
+                                if (value == 0)
+                                        break;
+                        }
+                        status = evil_operate(loop->body);
+                        if (shell_continue_requested) {
+                                if (--shell_continue_levels > 0)
+                                        break;
+                                shell_continue_requested = false;
+                                shell_continue_levels = 1;
+                        } else if (shell_break_requested) {
+                                if (--shell_break_levels > 0)
+                                        break;
+                                shell_break_requested = false;
+                                shell_break_levels = 1;
+                                break;
+                        } else if (shell_exit_requested || shell_return_requested) {
+                                break;
+                        }
+                        if (loop->step != NULL && !arith_words(loop->step, &value))
+                                break;
+                }
+                shell_loop_depth--;
+                return status;
+        }
         case CMD_SELECT:
                 shell_error("SELECT commands are not supported");
                 return 2;

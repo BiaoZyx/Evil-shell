@@ -196,7 +196,8 @@ static void scan_dollar_paren_raw(INPUT * nonnull in) {
                                 case_depth--;
                         continue;
                 } else if (c == '(') {
-                        depth++;
+                        if (case_depth == 0)
+                                depth++;
                 } else if (c == ')') {
                         if (case_depth == 0) {
                                 depth--;
@@ -1351,12 +1352,86 @@ static COMMAND_T * nullable parse_shell_command(INPUT * nonnull in,
 
 /* ── for ── */
 
+static void arith_for_append(WORD_LIST_T **tail, TOKEN_T *token, STAREA_T *s) {
+        WORD_LIST_T *node = stalloc(s, sizeof(WORD_LIST_T));
+        memset(node, 0, sizeof(*node));
+        if (token->type == TOK_WORD)
+                node->word = token->data.word;
+        else
+                node->word.elements = heredoc_literal(
+                    s, token->start, (size_t)(token->end - token->start));
+        *tail = node;
+}
+
+static COMMAND_T *nullable parse_arith_for(INPUT * nonnull in,
+                                           TOKEN_T * nonnull ctx,
+                                           size_t * nonnull h,
+                                           STAREA_T * nonnull s) {
+        struct for_arith_cmd *loop = stalloc(s, sizeof(struct for_arith_cmd));
+        WORD_LIST_T **tails[3];
+        int part = 0;
+        int depth = 0;
+
+        memset(loop, 0, sizeof(*loop));
+        tails[0] = &loop->init;
+        tails[1] = &loop->test;
+        tails[2] = &loop->step;
+
+        for (;;) {
+                TOKEN_T *t = lex1(in, ctx, h, 0, s);
+                if (t->type == TOK_EOF) {
+                        syntax_fail();
+                        break;
+                }
+                if (t->type == TOK_LPAREN) {
+                        depth++;
+                } else if (t->type == TOK_RPAREN) {
+                        if (depth > 0) {
+                                depth--;
+                        } else {
+                                TOKEN_T *t2 = lex1(in, ctx, h, 0, s);
+                                if (t2->type != TOK_RPAREN)
+                                        syntax_fail();
+                                break;
+                        }
+                } else if (t->type == TOK_SEMI && depth == 0) {
+                        if (part < 2)
+                                part++;
+                        continue;
+                }
+                arith_for_append(tails[part], t, s);
+                tails[part] = &(*tails[part])->next;
+        }
+
+        TOKEN_T *t = lex1(in, ctx, h, CHKKWD, s);
+        while (t->type == TOK_SEMI || t->type == TOK_NEWLINE)
+                t = lex1(in, ctx, h, CHKKWD, s);
+        if (t->type == TOK_DO) {
+                loop->body = parse_compound_body(in, ctx, h, s);
+                t = lex1(in, ctx, h, CHKKWD, s);
+                if (t->type != TOK_DONE)
+                        syntax_fail();
+        } else if (token_is(t, "{")) {
+                loop->body = parse_compound_body(in, ctx, h, s);
+                t = lex1(in, ctx, h, CHKKWD, s);
+                if (!token_is(t, "}"))
+                        syntax_fail();
+        } else {
+                syntax_fail();
+        }
+        COMMAND_T *c = cmd_new(CMD_ARITH_FOR, s);
+        c->body.for_arith = loop;
+        return c;
+}
+
 static COMMAND_T * nullable parse_for(INPUT * nonnull in,
                                       TOKEN_T * nonnull ctx,
                                       size_t * nonnull h,
                                       STAREA_T * nonnull s) {
         (void)cur_tok;
         TOKEN_T * t         = lex1(in, ctx, h, 0, s);
+        if (t->type == TOK_ARITH_CMD)
+                return parse_arith_for(in, ctx, h, s);
         if (t->type != TOK_WORD)
                 syntax_fail();
         struct for_cmd * fc = stalloc(s, sizeof(struct for_cmd));
