@@ -407,7 +407,15 @@ static void highlight_text(const char *text, size_t len) {
 
 static void render(const char *prompt, const EDIT *edit, const char *suggestion,
                    bool visual, size_t visual_start) {
-        fputs("\r\x1b[K", stdout);
+        size_t prompt_lines = 0;
+        for (const char *p = prompt; *p != '\0'; p++) {
+                if (*p == '\n')
+                        prompt_lines++;
+        }
+        if (prompt_lines > 0)
+                printf("\x1b[%zuA", prompt_lines);
+        fputs("\r", stdout);
+        fputs(prompt_lines > 0 ? "\x1b[J" : "\x1b[K", stdout);
         fputs(prompt, stdout);
         if (visual && visual_start != edit->pos) {
                 size_t start = visual_start < edit->pos ? visual_start : edit->pos;

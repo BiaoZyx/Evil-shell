@@ -18,11 +18,14 @@ BLD_DIR := build
 TARGET  := $(BLD_DIR)/evil-shell
 
 CPPFLAGS := -I$(INC_DIR)
-CFLAGS   := -std=c23 -O2 -g \
+OPTFLAGS ?= -O3 -g
+LTOFLAGS ?= -flto=full
+LLD      := $(shell command -v ld.lld 2>/dev/null)
+CFLAGS   := -std=c23 $(OPTFLAGS) $(LTOFLAGS) \
             -Wall -Wextra -Wpedantic \
             -Wno-nullability-extension -Wno-nullability-completeness
 DEPFLAGS := -MMD -MP
-LDFLAGS  ?=
+LDFLAGS  ?= $(LTOFLAGS) $(if $(LLD),-fuse-ld=lld,)
 LDLIBS   ?=
 
 SRCS := $(sort $(wildcard $(SRC_DIR)/*.c) $(wildcard $(LIB_DIR)/*.c))
