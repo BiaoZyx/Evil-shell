@@ -106,40 +106,52 @@ static COMMAND_T * nullable parse_arith(INPUT * nonnull,
 
 /* ── keyword table ── */
 
-typedef struct {
-        const char * name;
-        TOK_TYPE tok;
-} KW;
-static const KW kws[] = {
-    {"!",        TOK_BANG      },
-    {"[[",       TOK_COND_START},
-    {"]]",       TOK_COND_END  },
-    {"if",       TOK_IF        },
-    {"then",     TOK_THEN      },
-    {"else",     TOK_ELSE      },
-    {"elif",     TOK_ELIF      },
-    {"fi",       TOK_FI        },
-    {"case",     TOK_CASE      },
-    {"esac",     TOK_ESAC      },
-    {"for",      TOK_FOR       },
-    {"select",   TOK_SELECT    },
-    {"while",    TOK_WHILE     },
-    {"until",    TOK_UNTIL     },
-    {"do",       TOK_DO        },
-    {"done",     TOK_DONE      },
-    {"function", TOK_FUNCTION  },
-    {"coproc",   TOK_COPROC    },
-    {"in",       TOK_IN        },
-    {"time",     TOK_TIME      },
-};
-
 static TOK_TYPE kwd(const char * nonnull s, size_t n) {
-        for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
-                size_t ln = strlen(kws[i].name);
-                if (ln == n && memcmp(s, kws[i].name, n) == 0)
-                        return kws[i].tok;
+        switch (n) {
+        case 1:
+                return s[0] == '!' ? TOK_BANG : TOK_WORD;
+        case 2:
+                if (s[0] == '[' && s[1] == '[') return TOK_COND_START;
+                if (s[0] == ']' && s[1] == ']') return TOK_COND_END;
+                if (s[0] == 'i' && s[1] == 'f') return TOK_IF;
+                if (s[0] == 'i' && s[1] == 'n') return TOK_IN;
+                if (s[0] == 'f' && s[1] == 'i') return TOK_FI;
+                if (s[0] == 'd' && s[1] == 'o') return TOK_DO;
+                return TOK_WORD;
+        case 3:
+                return memcmp(s, "for", 3) == 0 ? TOK_FOR : TOK_WORD;
+        case 4:
+                switch (s[0]) {
+                case 't':
+                        if (memcmp(s, "then", 4) == 0) return TOK_THEN;
+                        if (memcmp(s, "time", 4) == 0) return TOK_TIME;
+                        break;
+                case 'e':
+                        if (memcmp(s, "else", 4) == 0) return TOK_ELSE;
+                        if (memcmp(s, "elif", 4) == 0) return TOK_ELIF;
+                        if (memcmp(s, "esac", 4) == 0) return TOK_ESAC;
+                        break;
+                case 'c':
+                        if (memcmp(s, "case", 4) == 0) return TOK_CASE;
+                        break;
+                case 'd':
+                        if (memcmp(s, "done", 4) == 0) return TOK_DONE;
+                        break;
+                }
+                return TOK_WORD;
+        case 5:
+                if (memcmp(s, "while", 5) == 0) return TOK_WHILE;
+                if (memcmp(s, "until", 5) == 0) return TOK_UNTIL;
+                return TOK_WORD;
+        case 6:
+                if (memcmp(s, "select", 6) == 0) return TOK_SELECT;
+                if (memcmp(s, "coproc", 6) == 0) return TOK_COPROC;
+                return TOK_WORD;
+        case 8:
+                return memcmp(s, "function", 8) == 0 ? TOK_FUNCTION : TOK_WORD;
+        default:
+                return TOK_WORD;
         }
-        return TOK_WORD;
 }
 
 /* ── lex ── */
@@ -264,10 +276,32 @@ static void scan_backtick_raw(INPUT * nonnull in) {
                 in->cursor++;
 }
 
+static unsigned char word_plain[256];
+static bool word_plain_ready;
+
+static void init_word_plain(void) {
+        if (word_plain_ready)
+                return;
+        memset(word_plain, 1, sizeof(word_plain));
+        for (const char *p = " \t\n|&;()<>\\'\"$`"; *p != '\0'; p++)
+                word_plain[(unsigned char)*p] = 0;
+        word_plain_ready = true;
+}
+
 static void scan_word_raw(INPUT * nonnull in) {
         int quote = 0;
 
+        init_word_plain();
+
         while (in->cursor < in->end) {
+                if (quote == 0) {
+                        const char *run = in->cursor;
+                        while (run < in->end && word_plain[(unsigned char)*run])
+                                run++;
+                        in->cursor = run;
+                        if (in->cursor >= in->end)
+                                break;
+                }
                 char c = *in->cursor;
 
                 if (quote == '\'') {
@@ -588,6 +622,34 @@ word:;
                         }
                 }
                 free(raw);
+        }
+
+        /* Fast path: a plain literal needs no word-parser state machine. */
+        bool plain = true;
+        for (const char *q = ws; q < in->cursor; q++) {
+                if (strchr("$'\"\\`~", *q) != NULL) {
+                        plain = false;
+                        break;
+                }
+        }
+        if (plain) {
+                size_t total = sizeof(WORD_T) + sizeof(WE_T) + wn + 1;
+                unsigned char *memory = stalignalloc(st, total, 8);
+                WORD_T *w = (WORD_T *)memory;
+                WE_T *e = (WE_T *)(w + 1);
+                char *text = (char *)(e + 1);
+                memset(w, 0, sizeof(*w));
+                memset(e, 0, sizeof(*e));
+                memcpy(text, ws, wn);
+                text[wn] = '\0';
+                e->type = WE_LITERAL;
+                e->data.literal = text;
+                w->elements = e;
+                tok->type = TOK_WORD;
+                tok->start = ws;
+                tok->end = in->cursor;
+                tok->data.word = *w;
+                return tok;
         }
 
         /* parse word via parse_word */
