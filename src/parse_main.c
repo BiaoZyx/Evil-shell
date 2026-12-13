@@ -8,6 +8,7 @@
 static void heredoc_consume(INPUT * in, STAREA_T * st);
 
 static bool syntax_error;
+static bool list_newline_pending;
 static bool newline_continues;
 bool parse_error_pending(void) {
         return syntax_error;
@@ -407,6 +408,11 @@ again:
         if (in->cursor < in->end && *in->cursor == '#') {
                 while (in->cursor < in->end && *in->cursor != '\n')
                         in->cursor++;
+                goto again;
+        }
+        if (in->cursor + 1 < in->end && in->cursor[0] == '\\'
+            && in->cursor[1] == '\n') {
+                in->cursor += 2; /* line continuation between tokens */
                 goto again;
         }
         tok->start = in->cursor;
@@ -983,7 +989,15 @@ static COMMAND_T * nullable parse_list1(INPUT * nonnull in,
         COMMAND_T * l = parse_pipeline_command(in, ctx, h, s);
         if (!l) return NULL;
         for (;;) {
-                TOKEN_T * t = lex1(in, ctx, h, 0, s);
+                TOKEN_T synthetic = {.type = TOK_NEWLINE, .start = in->cursor,
+                                     .end = in->cursor};
+                TOKEN_T * t;
+                if (list_newline_pending) {
+                        list_newline_pending = false;
+                        t = &synthetic;
+                } else {
+                        t = lex1(in, ctx, h, 0, s);
+                }
                 int co      = 0;
                 switch (t->type) {
                 case TOK_AND_AND:
@@ -1379,8 +1393,10 @@ static COMMAND_T * nullable parse_simple_command(INPUT * nonnull in,
                         continue;
                 }
                 default:
-                        if (t->type == TOK_NEWLINE && had_pending)
+                        if (t->type == TOK_NEWLINE && had_pending) {
+                                list_newline_pending = true;
                                 goto done; /* heredoc body already consumed */
+                        }
                         unlex(in, ctx, h, t->start);
                         goto done;
                 }
