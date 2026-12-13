@@ -3,6 +3,39 @@
 > 愿景：一个兼容 POSIX sh、逐步对齐 bash，并带有现代交互体验（补全、autosuggestions、高亮、行编辑）的 shell。
 > 原则：每对齐一个功能，就同时对齐它对应的选项与测试。
 
+## 优先级总览（从高到低）
+
+### P0：先补齐原定于 bash 之前的 POSIX 项
+
+- [ ] P0-1 验收：扩充 `tests/` 到 150+ POSIX 用例、逐节 POSIX checklist、错误路径测试、ASan/UBSan 或 valgrind
+- [ ] P0-2 展开语义：`$@`/`$*` 完整组合、未设置 vs 空值、IFS 组合、展开顺序、glob 与引号逐字符
+- [ ] P0-3 `set -e` / `set -u` 的逐条上下文规则
+- [ ] P0-4 保留字上下文识别、语法错误信息与恢复位置
+- [ ] P0-5 heredoc 续行/`<<-` 完整规则、`$0` 规则、算术赋值副作用
+- [ ] P0-6 管道子 shell 语义与 `lastpipe`
+- [ ] P0-7 架构清理：错误处理约定、内存所有权、parser/executor/expansion 内部接口
+
+### P1：bash 核心对齐
+
+- [ ] P1-1 扩展展开：`${x@Q}` 等 `@` 变换、`${x^^}`/`${x,,}`、`${!prefix*}`、切片/关联数组完整语义
+- [ ] P1-2 `extglob`、`globstar`、`nocaseglob`、`lastpipe`
+- [ ] P1-3 进程替换 `<(...)` / `>(...)`
+- [ ] P1-4 `select`、`coproc`、`time`、`printf -v`、`mapfile`/`readarray`
+- [ ] P1-5 `pushd/popd/dirs`、`disown`、`history`、`complete`/`compgen`
+- [ ] P1-6 `shopt` 全量选项行为、选项冲突规则
+- [ ] P1-7 `$LINENO`、`$BASH_SOURCE` 等剩余特殊变量
+
+### P2：现代化交互打磨
+
+- [ ] P2-1 补全：候选菜单、模糊匹配、大小写不敏感
+- [ ] P2-2 autosuggestions：基于补全、模糊匹配
+- [ ] P2-3 高亮主题与颜色配置
+- [ ] P2-4 历史：Ctrl-R 反向搜索、多会话共享
+- [ ] P2-5 自定义键绑定、提示符颜色/退出码/git 状态
+- [ ] P2-6 `setopt` 值型选项、近似建议、`.evilrc` 持久化
+- [ ] P2-7 vim 模式完整键位与 text objects
+- [ ] P2-8 `src/Eviline` 接口抽取并并入 REPL
+
 ## 0. 当前状态
 
 - [x] `make` 生成 `build/evil-shell`
@@ -69,7 +102,7 @@ src/Eviline/     行编辑/终端实验代码（待并入 REPL）
 - [x] 路径名展开（globbing）与 `set -f`
 - [x] 命令替换、算术展开
 - [x] 波浪号 `~`
-- [ ] `~user`
+- [x] `~user`
 - [ ] glob 与引号混合的逐字符规则
 - [x] IFS 非空白分隔符的完整空字段规则
 - [x] `$@` 与其他展开混合的细粒度规则
@@ -133,7 +166,7 @@ src/Eviline/     行编辑/终端实验代码（待并入 REPL）
 - [x] `set -u` nounset
 - [x] `set -x` xtrace
 - [x] `set -f` noglob
-- [ ] `set -a` allexport
+- [x] `set -a` allexport
 - [ ] `set -b` notify
 - [x] `set -C` noclobber
 - [x] `set -m` monitor
