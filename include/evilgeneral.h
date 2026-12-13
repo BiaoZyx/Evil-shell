@@ -13,6 +13,9 @@
 #define nullable
 #endif
 #define nodiscard [[nodiscard]]
+// branch hints
+#define LIKELY(x) __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define FAIL 1
 #define SUCCESS 0
 
