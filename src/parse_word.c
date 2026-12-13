@@ -611,7 +611,15 @@ static WORD_T * nullable parse_word_mode(INPUT * nonnull in,
                                                                  : V_ARRAY;
                                                 have_subscript = true;
                                                 p              = sub_end + 1;
-                                                if (p < interior_end) {
+                                                if (p < interior_end && *p == ':') {
+                                                        we->data.var_pair.name = *wname;
+                                                        we->data.var_pair.a = node->word.elements;
+                                                        we->data.var_pair.b = we_literal(
+                                                            st, p + 1,
+                                                            (size_t)(interior_end - p - 1));
+                                                        we->sub_op = V_ARRAY_SLICE;
+                                                        p = interior_end;
+                                                } else if (p < interior_end) {
                                                         word_error =
                                                             true; /* operators
                                                                      on elements

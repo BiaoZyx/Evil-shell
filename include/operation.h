@@ -38,7 +38,7 @@ typedef enum var_subop {
         V_SUBSTR,
         V_ARRAY,
         V_ARRAY_LEN,
-        V_ARRAY_KEYS, V_TRANSFORM, V_PREFIX_NAMES,
+        V_ARRAY_KEYS, V_TRANSFORM, V_PREFIX_NAMES, V_ARRAY_SLICE,
 } VAR_SUBOP;
 
 typedef enum {

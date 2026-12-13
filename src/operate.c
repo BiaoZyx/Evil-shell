@@ -1319,6 +1319,40 @@ static void array_join(BUF * out, const char * name, char separator) {
         argv_free(&values);
 }
 
+static void slice_argv(ARGV *all, const char *slice_text, ARGV *out) {
+        const char *colon = strchr(slice_text, ':');
+        char *offset_text = colon == NULL
+                                ? shell_strdup(slice_text)
+                                : shell_strndup(slice_text, (size_t)(colon - slice_text));
+        char *length_text = colon == NULL ? NULL : shell_strdup(colon + 1);
+        long long offset = 0, length = 0;
+        long long n = (long long)all->len;
+
+        (void)arithmetic_value(offset_text, &offset);
+        long long start = offset < 0 ? n + offset : offset;
+        if (start < 0) start = 0;
+        if (start > n) start = n;
+        long long count;
+        if (length_text != NULL && length_text[0] != '\0') {
+                (void)arithmetic_value(length_text, &length);
+                count = length;
+        } else {
+                count = n - start;
+        }
+        if (count < 0) {
+                long long end = n + count;
+                count = end - start;
+                if (count < 0)
+                        count = 0;
+        }
+        if (start + count > n)
+                count = n - start;
+        for (long long i = 0; i < count; i++)
+                argv_push(out, shell_strdup(all->items[start + i]));
+        free(offset_text);
+        free(length_text);
+}
+
 typedef struct procfile_entry {
         int fd;
         struct procfile_entry * next;
@@ -1638,6 +1672,29 @@ static char * render_word(const WORD_T * word) {
                                         buf_append(&out, names.items[i]);
                                 }
                                 argv_free(&names);
+                                free(subscript);
+                                break;
+                        }
+                        case V_ARRAY_SLICE: {
+                                WORD_T subword = {0};
+                                subword.elements = element->data.var_pair.a;
+                                char *subscript = render_word(&subword);
+                                ARGV all = {0};
+                                ARGV sliced = {0};
+                                array_values(name, &all);
+                                const char *slice = element->data.var_pair.b == NULL
+                                                        ? ""
+                                                        : element->data.var_pair.b->data.literal;
+                                slice_argv(&all, slice, &sliced);
+                                const char *ifs = shellvar_get("IFS");
+                                char separator = subscript[0] == '*' ? (ifs == NULL ? ' ' : ifs[0]) : ' ';
+                                for (size_t i = 0; i < sliced.len; i++) {
+                                        if (i != 0 && separator != '\0')
+                                                buf_putc(&out, separator);
+                                        buf_append(&out, sliced.items[i]);
+                                }
+                                argv_free(&all);
+                                argv_free(&sliced);
                                 free(subscript);
                                 break;
                         }
@@ -2769,6 +2826,40 @@ static void glob_extended(const char *pattern, ARGV *out) {
                 qsort(out->items, out->len, sizeof(out->items[0]), casefold_compare);
 }
 
+static void append_field_list(FIELDS *fields, BUF *current, BUF *pattern,
+                              ARGV *values, bool star, bool quoted,
+                              const char *ifs, bool *keep_empty) {
+        if (quoted && star) {
+                char separator = ifs[0];
+                BUF joined;
+                buf_init(&joined);
+                for (size_t i = 0; i < values->len; i++) {
+                        if (i != 0 && separator != '\0')
+                                buf_putc(&joined, separator);
+                        buf_append(&joined, values->items[i]);
+                }
+                append_split(fields, current, pattern, joined.data, true, ifs,
+                             keep_empty);
+                free(joined.data);
+        } else if (quoted) {
+                for (size_t i = 0; i < values->len; i++) {
+                        if (i != 0)
+                                fields_push(fields, current, pattern);
+                        buf_append(current, values->items[i]);
+                        pattern_append(pattern, values->items[i], true);
+                }
+                if (values->len > 0)
+                        *keep_empty = true;
+        } else {
+                for (size_t i = 0; i < values->len; i++) {
+                        if (i != 0 && current->len > 0)
+                                fields_push(fields, current, pattern);
+                        append_split(fields, current, pattern, values->items[i],
+                                     false, ifs, keep_empty);
+                }
+        }
+}
+
 static void expand_word_argv(const WORD_T * word, ARGV * argv) {
         BUF current;
         BUF pattern;
@@ -2868,9 +2959,17 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                         } else if (element->sub_op == V_ARRAY ||
                                    element->sub_op == V_ARRAY_LEN ||
                                    element->sub_op == V_ARRAY_KEYS ||
-                                   element->sub_op == V_PREFIX_NAMES) {
-                                char * subscript = render_word_list(
-                                    element->data.var_word.words);
+                                   element->sub_op == V_PREFIX_NAMES ||
+                                   element->sub_op == V_ARRAY_SLICE) {
+                                char * subscript;
+                                if (element->sub_op == V_ARRAY_SLICE) {
+                                        WORD_T subword = {0};
+                                        subword.elements = element->data.var_pair.a;
+                                        subscript = render_word(&subword);
+                                } else {
+                                        subscript = render_word_list(
+                                            element->data.var_word.words);
+                                }
                                 if (element->sub_op == V_ARRAY_LEN) {
                                         if (strcmp(name, "PIPESTATUS") == 0)
                                                 materialize_pipestatus();
@@ -2895,7 +2994,16 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                                            strcmp(subscript, "*") == 0) {
                                         ARGV values = {0};
                                         bool star   = subscript[0] == '*';
-                                        if (element->sub_op == V_ARRAY_KEYS) {
+                                        if (element->sub_op == V_ARRAY_SLICE) {
+                                                ARGV all = {0};
+                                                array_values(name, &all);
+                                                const char *slice =
+                                                    element->data.var_pair.b == NULL
+                                                        ? ""
+                                                        : element->data.var_pair.b->data.literal;
+                                                slice_argv(&all, slice, &values);
+                                                argv_free(&all);
+                                        } else if (element->sub_op == V_ARRAY_KEYS) {
                                                 array_keys(name, &values);
                                         } else if (element->sub_op == V_PREFIX_NAMES) {
                                                 if (shellvar_is_array(name))
@@ -2905,76 +3013,8 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                                         } else {
                                                 array_values(name, &values);
                                         }
-                                        if (quoted && star) {
-                                                const char * ifs =
-                                                    shellvar_get("IFS");
-                                                char separator =
-                                                    ifs == NULL ? ' ' : ifs[0];
-                                                BUF joined;
-                                                buf_init(&joined);
-                                                for (size_t i = 0;
-                                                     i < values.len;
-                                                     i++) {
-                                                        if (i != 0 &&
-                                                            separator != '\0')
-                                                                buf_putc(
-                                                                    &joined,
-                                                                    separator);
-                                                        buf_append(
-                                                            &joined,
-                                                            values.items[i]);
-                                                }
-                                                append_split(&fields,
-                                                             &current,
-                                                             &pattern,
-                                                             joined.data,
-                                                             true,
-                                                             ifs,
-                                                             &keep_empty);
-                                                free(joined.data);
-                                        } else if (quoted) {
-                                                for (size_t i = 0;
-                                                     i < values.len;
-                                                     i++) {
-                                                        if (i != 0)
-                                                                fields_push(
-                                                                    &fields,
-                                                                    &current,
-                                                                    &pattern);
-                                                        buf_append(
-                                                            &current,
-                                                            values.items[i]);
-                                                        pattern_append(
-                                                            &pattern,
-                                                            values.items[i],
-                                                            true);
-                                                }
-                                                if (values.len > 0)
-                                                        keep_empty = true;
-                                        } else {
-                                                const char * ifs =
-                                                    shellvar_get("IFS");
-                                                for (size_t i = 0;
-                                                     i < values.len;
-                                                     i++) {
-                                                        if (i != 0 &&
-                                                            current.len > 0)
-                                                                fields_push(
-                                                                    &fields,
-                                                                    &current,
-                                                                    &pattern);
-                                                        append_split(
-                                                            &fields,
-                                                            &current,
-                                                            &pattern,
-                                                            values.items[i],
-                                                            false,
-                                                            ifs == NULL
-                                                                ? " \t\n"
-                                                                : ifs,
-                                                            &keep_empty);
-                                                }
-                                        }
+                                        append_field_list(&fields, &current, &pattern, &values, star, quoted, ifs,
+                                                        &keep_empty);
                                         argv_free(&values);
                                 } else {
                                         const char * v =
@@ -3791,11 +3831,13 @@ static void env_save_restore(ENV_SAVE * save) {
 /* ── external commands and builtins ── */
 
 static void trap_handler(int sig) {
-        trap_pending[sig] = 1;
+        trap_pending[sig]    = 1;
+        trap_pending_any     = 1;
 }
 
 static void trap_run_pending(void) {
-        if (trap_running) return;
+        if (trap_running || !trap_pending_any) return;
+        trap_pending_any = 0;
         trap_running = true;
         for (int sig = 1; sig < NSIG; sig++) {
                 if (!trap_pending[sig]) continue;
