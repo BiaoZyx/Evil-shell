@@ -189,11 +189,23 @@ static void update_window_size(void) {
         }
 }
 
+static bool run_prompt_command(const char * key, const char * value, void * arg) {
+        (void)key;
+        (void)arg;
+        if (value != NULL && value[0] != '\0')
+                (void)evil_shell_run_string(value);
+        return true;
+}
+
 static char * read_command_line(void) {
         update_window_size();
-        const char * prompt_command = shellvar_get("PROMPT_COMMAND");
-        if (prompt_command != NULL && prompt_command[0] != '\0')
-                (void)evil_shell_run_string(prompt_command);
+        if (shellvar_is_array("PROMPT_COMMAND")) {
+                shellvar_array_each("PROMPT_COMMAND", run_prompt_command, NULL);
+        } else {
+                const char * prompt_command = shellvar_get("PROMPT_COMMAND");
+                if (prompt_command != NULL && prompt_command[0] != '\0')
+                        (void)evil_shell_run_string(prompt_command);
+        }
         const char * ps1 = shellvar_get("PS1");
         if (ps1 == NULL) ps1 = geteuid() == 0 ? "# " : "$ ";
         char * prompt = evil_expand_prompt(ps1);
@@ -254,6 +266,13 @@ static int run_interactive(void) {
                                 continue;
                         }
                         break;
+                }
+                const char * ps0 = shellvar_get("PS0");
+                if (ps0 != NULL && ps0[0] != '\0') {
+                        char * expanded = evil_expand_prompt(ps0);
+                        fputs(expanded, stdout);
+                        fflush(stdout);
+                        free(expanded);
                 }
                 status = run_source(line);
                 free(line);

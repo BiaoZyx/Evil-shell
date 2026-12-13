@@ -208,6 +208,7 @@ static bool opt_vi;
 static bool opt_ignoreeof;
 static bool opt_xpg_echo;
 static bool opt_posix;
+static bool opt_braceexpand = true;
 
 static bool shell_interactive;
 
@@ -2659,6 +2660,9 @@ static void fields_append_owned(FIELDS *fields, char *value, char *pattern) {
 
 static void brace_expand_fields(FIELDS * fields) {
         FIELDS out = {0};
+
+        if (!opt_braceexpand)
+                return;
 
         for (size_t i = 0; i < fields->len; i++) {
                 const char *pattern = fields->patterns[i] != NULL
@@ -6123,6 +6127,7 @@ static bool * option_value(const char * name) {
         if (strcmp(name, "ignoreeof") == 0) return &opt_ignoreeof;
         if (strcmp(name, "xpg_echo") == 0) return &opt_xpg_echo;
         if (strcmp(name, "posix") == 0) return &opt_posix;
+        if (strcmp(name, "braceexpand") == 0) return &opt_braceexpand;
         return NULL;
 }
 
@@ -6140,6 +6145,8 @@ static bool * option_by_flag(char flag) {
                 return &opt_noglob;
         case 'H':
                 return &shop_histexpand;
+        case 'B':
+                return &opt_braceexpand;
         case 'm':
                 return &opt_monitor;
         case 'n':
@@ -9255,6 +9262,17 @@ static int run_simple(COMMAND_T * command) {
                         status = run_function(function, argc, argv);
                 } else if (builtin_name(argv[0])) {
                         status = run_builtin(argv, argc);
+                } else if (find_in_path(argv[0]) == NULL
+                           && function_find("command_not_found_handle") != NULL) {
+                        SHELL_FUNCTION_T *handler = function_find("command_not_found_handle");
+                        size_t handler_argc = argc + 1;
+                        char **handler_argv = mem_alloc((handler_argc + 1) * sizeof(*handler_argv));
+                        handler_argv[0] = "command_not_found_handle";
+                        for (size_t i = 0; i < argc; i++)
+                                handler_argv[i + 1] = argv[i];
+                        handler_argv[handler_argc] = NULL;
+                        status = run_function(handler, handler_argc, handler_argv);
+                        free(handler_argv);
                 } else if (shop_autocd && argc == 1) {
                         struct stat info;
                         if (stat(argv[0], &info) == 0 && S_ISDIR(info.st_mode)) {
