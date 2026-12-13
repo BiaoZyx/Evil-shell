@@ -48,6 +48,10 @@ typedef struct shell_job SHELL_JOB_T;
 static SHELL_JOB_T * job_by_spec(const char * spec);
 static void job_add_state(pid_t pid, const char * command, bool stopped);
 static void set_pipestatus(const int * statuses, size_t count);
+static void materialize_pipestatus(void);
+static int saved_pipe_statuses[128];
+static size_t saved_pipe_status_count;
+static bool pipestatus_dirty;
 
 static int shell_setenv(const char * name, const char * value, int overwrite) {
         (void)overwrite;
@@ -259,9 +263,11 @@ static bool shell_continue_requested;
 static int shell_break_levels    = 1;
 static int shell_continue_levels = 1;
 static int shell_loop_depth;
+static int return_context_depth;
 static char * shell_exit_trap;
 static char * trap_actions[NSIG];
 static volatile sig_atomic_t trap_pending[NSIG];
+static volatile sig_atomic_t trap_pending_any;
 static bool trap_running;
 static bool in_exit_trap;
 static int exit_trap_status;
@@ -736,6 +742,7 @@ static char * capture_command(COMMAND_T * command) {
                 return buf_steal(&output);
         }
 
+        fflush(NULL);
         pid = fork();
         if (pid == -1) {
                 shell_error("fork: %s", strerror(errno));
@@ -1235,6 +1242,8 @@ static const char * array_key(const char * name,
 }
 
 static const char * array_element(const char * name, const char * subscript) {
+        if (strcmp(name, "PIPESTATUS") == 0)
+                materialize_pipestatus();
         char buffer[64];
         return shellvar_array_get(
             name, array_key(name, subscript, buffer, sizeof(buffer)));
@@ -1262,6 +1271,8 @@ static bool array_collect_cb(const char * key, const char * value, void * arg) {
 }
 
 static void array_values(const char * name, ARGV * out) {
+        if (strcmp(name, "PIPESTATUS") == 0)
+                materialize_pipestatus();
         shellvar_array_each(name, array_collect_cb, out);
 }
 
@@ -1272,6 +1283,8 @@ static bool array_key_cb(const char * key, const char * value, void * arg) {
 }
 
 static void array_keys(const char * name, ARGV * out) {
+        if (strcmp(name, "PIPESTATUS") == 0)
+                materialize_pipestatus();
         shellvar_array_each(name, array_key_cb, out);
 }
 
@@ -1314,6 +1327,7 @@ static char * make_procsub(COMMAND_T * cmd, bool input) {
                 shell_error("pipe: %s", strerror(errno));
                 return shell_strdup("");
         }
+        fflush(NULL);
         pid_t pid = fork();
         if (pid == -1) {
                 close(fds[0]);
@@ -1540,6 +1554,8 @@ static char * render_word(const WORD_T * word) {
                                 char * subscript = render_word_list(
                                     element->data.var_word.words);
                                 if (element->sub_op == V_ARRAY_LEN) {
+                                        if (strcmp(name, "PIPESTATUS") == 0)
+                                                materialize_pipestatus();
                                         size_t length;
                                         char number[32];
                                         if (strcmp(subscript, "@") == 0 ||
@@ -1762,17 +1778,21 @@ static char * render_word_list(WORD_LIST_T * words) {
         return buf_steal(&out);
 }
 
+static STAREA_T * scratch_arena;
+
 static char * expand_text(const char * text) {
-        STAREA_T * arena = stnew();
         TOKEN_T ctx[5];
         INPUT input = {
             .source = text, .cursor = text, .end = text + strlen(text)};
         char * result;
 
+        if (scratch_arena == NULL)
+                scratch_arena = stnew();
+        STCHECKPOINT_T checkpoint = stcheckpoint(scratch_arena);
         memset(ctx, 0, sizeof(ctx));
-        WORD_T * word = parse_arith_word(&input, arena);
+        WORD_T * word = parse_arith_word(&input, scratch_arena);
         result        = word == NULL ? shell_strdup(text) : render_word(word);
-        stdestroy(arena);
+        strewind(scratch_arena, checkpoint);
         return result;
 }
 
@@ -1841,8 +1861,14 @@ static void fields_push(FIELDS * fields, BUF * value, BUF * pattern) {
                                                cap * sizeof(*fields->patterns));
                 fields->cap      = cap;
         }
-        fields->values[fields->len]   = buf_steal(value);
-        fields->patterns[fields->len] = buf_steal(pattern);
+        char * stored_value = buf_steal(value);
+        char * stored_pattern = buf_steal(pattern);
+        if (stored_pattern != NULL && strcmp(stored_value, stored_pattern) == 0) {
+                free(stored_pattern);
+                stored_pattern = NULL;
+        }
+        fields->values[fields->len] = stored_value;
+        fields->patterns[fields->len] = stored_pattern;
         fields->len++;
         buf_init(value);
         buf_init(pattern);
@@ -2289,6 +2315,8 @@ static void brace_expand_one(const char * value,
                              const char * pattern,
                              FIELDS * out,
                              int depth) {
+        if (pattern == NULL)
+                pattern = value;
         size_t len           = strlen(value);
         unsigned char * mask = NULL;
         size_t * patpos      = NULL;
@@ -2444,12 +2472,34 @@ static void brace_expand_one(const char * value,
         free(patpos);
 }
 
+static void fields_append_owned(FIELDS *fields, char *value, char *pattern) {
+        if (fields->len == fields->cap) {
+                size_t cap = fields->cap == 0 ? 8 : fields->cap * 2;
+                fields->values = mem_realloc(fields->values,
+                                             cap * sizeof(*fields->values));
+                fields->patterns = mem_realloc(fields->patterns,
+                                               cap * sizeof(*fields->patterns));
+                fields->cap = cap;
+        }
+        fields->values[fields->len] = value;
+        fields->patterns[fields->len] = pattern;
+        fields->len++;
+}
+
 static void brace_expand_fields(FIELDS * fields) {
         FIELDS out = {0};
 
         for (size_t i = 0; i < fields->len; i++) {
-                brace_expand_one(
-                    fields->values[i], fields->patterns[i], &out, 0);
+                const char *pattern = fields->patterns[i] != NULL
+                                          ? fields->patterns[i]
+                                          : fields->values[i];
+                if (strchr(pattern, '{') == NULL) {
+                        /* Nothing to expand: move the field without copying. */
+                        fields_append_owned(&out, fields->values[i],
+                                            fields->patterns[i]);
+                        continue;
+                }
+                brace_expand_one(fields->values[i], fields->patterns[i], &out, 0);
                 free(fields->values[i]);
                 free(fields->patterns[i]);
         }
@@ -2560,6 +2610,8 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                                 char * subscript = render_word_list(
                                     element->data.var_word.words);
                                 if (element->sub_op == V_ARRAY_LEN) {
+                                        if (strcmp(name, "PIPESTATUS") == 0)
+                                                materialize_pipestatus();
                                         char number[32];
                                         size_t length;
                                         if (strcmp(subscript, "@") == 0 ||
@@ -2854,15 +2906,16 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
         }
         if (current.len > 0 || keep_empty)
                 fields_push(&fields, &current, &pattern);
-        else {
-                free(current.data);
-                free(pattern.data);
-        }
+        free(current.data);
+        free(pattern.data);
 
         brace_expand_fields(&fields);
 
         for (size_t i = 0; i < fields.len; i++) {
-                const char * pat = fields.patterns[i];
+                char * owned_pattern = fields.patterns[i];
+                const char * pat = owned_pattern != NULL
+                                       ? owned_pattern
+                                       : fields.values[i];
                 if (!opt_noglob && pat != NULL && pattern_has_meta(pat)) {
                         glob_t matches;
                         int glob_flags = shop_dotglob ? GLOB_PERIOD : 0;
@@ -2879,6 +2932,7 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                                 }
                                 globfree(&matches);
                                 free(fields.values[i]);
+                                free(owned_pattern);
                                 continue;
                         }
                         globfree(&matches);
@@ -2886,14 +2940,17 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                                 shell_error("%s: no match", pat);
                                 expansion_failed = true;
                                 free(fields.values[i]);
+                                free(owned_pattern);
                                 continue;
                         }
                         if (shop_nullglob) {
                                 free(fields.values[i]);
+                                free(owned_pattern);
                                 continue;
                         }
                 }
                 argv_push(argv, fields.values[i]);
+                free(owned_pattern);
         }
         free(fields.values);
         free(fields.patterns);
@@ -3268,6 +3325,8 @@ static bool assign_array_word(const WORD_T * word) {
 
         if (array == NULL || array->type != WE_ARRAY) return false;
         name = render_word(&array->data.array.name);
+        if (strcmp(name, "PIPESTATUS") == 0)
+                pipestatus_dirty = false;
         (void)shellvar_make_array(name, false);
         if ((array->flags & (WE_FLAGS)WE_F_ARRAY_APPEND) != 0)
                 index = shellvar_array_next_index(name);
@@ -3312,6 +3371,8 @@ static bool apply_assignment(const char * rendered) {
 
         if (!parse_assignment_text(rendered, &parts)) return false;
         char * name = shell_strndup(rendered, parts.name_len);
+        if (strcmp(name, "PIPESTATUS") == 0)
+                pipestatus_dirty = false;
         bool ok;
         if (!parts.has_subscript && strcmp(name, "RANDOM") == 0) {
                 random_state  = strtoul(parts.value, NULL, 10);
@@ -3544,6 +3605,7 @@ static int wait_foreground(pid_t pid, pid_t pgid, const char * command) {
 
 static int run_external(char ** argv) {
         bool jc   = job_control_on();
+        fflush(NULL);
         pid_t pid = fork();
 
         if (pid == -1) {
@@ -4579,7 +4641,13 @@ static int builtin_dot(size_t argc, char ** argv) {
                 shell_positional_count = new_count;
         }
 
+        return_context_depth++;
         int status = evil_shell_run_string(source.data);
+        return_context_depth--;
+        if (shell_return_requested) {
+                status = shell_return_status;
+                shell_return_requested = false;
+        }
         memcpy(shell_positional, saved_positional, sizeof(saved_positional));
         shell_positional_count = saved_count;
         free(source.data);
@@ -7748,6 +7816,10 @@ static int run_builtin(char ** argv, size_t argc) {
                 return 0;
         }
         if (strcmp(name, "return") == 0) {
+                if (return_context_depth == 0) {
+                        shell_error("return: can only return from a function or sourced script");
+                        return 1;
+                }
                 shell_return_requested = true;
                 shell_return_status    = last_status;
                 if (argc > 1) {
@@ -8003,7 +8075,9 @@ run_function(SHELL_FUNCTION_T * function, size_t argc, char ** argv) {
         shell_return_requested = false;
         shell_return_status    = last_status;
         shellvar_push_frame();
+        return_context_depth++;
         status = evil_operate(function->body);
+        return_context_depth--;
         shellvar_pop_frame();
         if (shell_return_requested) {
                 status                 = shell_return_status;
@@ -8163,10 +8237,7 @@ static int run_simple(COMMAND_T * command) {
                 status = capture_count > 0 ? last_capture_status : 0;
         } else {
                 size_t argc  = rendered.len - command_index;
-                char ** argv = mem_alloc((argc + 1) * sizeof(*argv));
-                memcpy(
-                    argv, rendered.items + command_index, argc * sizeof(*argv));
-                argv[argc] = NULL;
+                char ** argv = rendered.items + command_index;
                 SHELL_FUNCTION_T * function;
 
                 if (is_special_builtin(argv[0])) {
@@ -8178,10 +8249,8 @@ static int run_simple(COMMAND_T * command) {
                 } else {
                         status = run_external(argv);
                 }
-                free(argv);
         }
 
-        fflush(NULL);
         if (exec_persist_redirs) {
                 exec_persist_redirs = false;
                 for (size_t i = 0; i < saved_count; i++)
@@ -8228,16 +8297,28 @@ static void pipeline_flatten(COMMAND_T * command,
         stages[(*count)++] = command;
 }
 
-static void set_pipestatus(const int * statuses, size_t count) {
+
+static void materialize_pipestatus(void) {
+        if (!pipestatus_dirty)
+                return;
+        pipestatus_dirty = false;
         (void)shellvar_make_array("PIPESTATUS", false);
         shellvar_array_clear("PIPESTATUS");
-        for (size_t i = 0; i < count; i++) {
+        for (size_t i = 0; i < saved_pipe_status_count; i++) {
                 char key[32];
                 char value[32];
                 snprintf(key, sizeof(key), "%zu", i);
-                snprintf(value, sizeof(value), "%d", statuses[i]);
+                snprintf(value, sizeof(value), "%d", saved_pipe_statuses[i]);
                 (void)shellvar_array_set("PIPESTATUS", key, value);
         }
+}
+
+static void set_pipestatus(const int * statuses, size_t count) {
+        if (count > sizeof(saved_pipe_statuses) / sizeof(saved_pipe_statuses[0]))
+                count = sizeof(saved_pipe_statuses) / sizeof(saved_pipe_statuses[0]);
+        memcpy(saved_pipe_statuses, statuses, count * sizeof(int));
+        saved_pipe_status_count = count;
+        pipestatus_dirty = true;
 }
 
 static int run_pipeline(COMMAND_T * command) {
@@ -8276,6 +8357,7 @@ static int run_pipeline(COMMAND_T * command) {
         }
 
         bool jc = job_control_on();
+        fflush(NULL);
         for (size_t i = 0; i < count; i++) {
                 pids[i] = fork();
                 if (pids[i] == -1) {
@@ -8811,7 +8893,8 @@ static int run_dispatch(COMMAND_T * command, bool * errexit_exempt) {
                 }
                 case CONN_AMP: {
                         bool jc   = job_control_on();
-                        pid_t pid = fork();
+                        fflush(NULL);
+        pid_t pid = fork();
                         if (pid == -1) {
                                 shell_error("fork: %s", strerror(errno));
                                 return 1;
@@ -8871,7 +8954,8 @@ static int run_dispatch(COMMAND_T * command, bool * errexit_exempt) {
                 return evil_operate(group_body(command));
         case CMD_SUBSHELL: {
                 bool jc   = job_control_on();
-                pid_t pid = fork();
+                fflush(NULL);
+        pid_t pid = fork();
                 int status;
                 if (pid == -1) {
                         shell_error("fork: %s", strerror(errno));
