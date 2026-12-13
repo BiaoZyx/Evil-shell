@@ -288,6 +288,8 @@ typedef struct shell_job {
 
 static SHELL_JOB_T *shell_jobs;
 static int next_job_id = 1;
+static size_t function_generation;
+static bool arena_persistent_refs;
 
 static pid_t shell_pgid;
 static int job_terminal = -1;
@@ -6182,6 +6184,7 @@ static int run_builtin(char **argv, size_t argc) {
                         for (size_t j = 0; j < count; j++)
                                 shell_positional[j] = arena_strdup(argv[i + j]);
                         shell_positional_count = count;
+                        arena_persistent_refs = true; /* positional args live in the arena */
                 }
                 return 0;
         }
@@ -6314,6 +6317,7 @@ static void function_set(const char *name, COMMAND_T *body) {
                 shell_functions = function;
         }
         function->body = body;
+        function_generation++;
 }
 
 static int run_function(SHELL_FUNCTION_T *function, size_t argc, char **argv) {
@@ -7425,8 +7429,13 @@ int evil_shell_run_string(const char *source) {
         status = last_status;
 
         while (input.cursor < input.end && !shell_exit_requested) {
+                STCHECKPOINT_T checkpoint = stcheckpoint(session_arena);
+                size_t generation = function_generation;
+                bool saved_refs = arena_persistent_refs;
+                bool stop = false;
                 const char *before = input.cursor;
 
+                arena_persistent_refs = false;
                 if (opt_verbose) {
                         const char *line_end = input.cursor;
                         while (line_end < input.end && *line_end != '\n')
@@ -7442,12 +7451,21 @@ int evil_shell_run_string(const char *source) {
                                 shell_exit_requested = true;
                                 shell_exit_status = 2;
                         }
-                        break;
+                        stop = true;
                 }
-                if (command != NULL && !opt_noexec)
-                        status = evil_operate(command);
-                if (input.cursor == before)
-                        break; /* no progress: avoid spinning on malformed input */
+                if (!stop) {
+                        if (command != NULL && !opt_noexec)
+                                status = evil_operate(command);
+                        if (input.cursor == before)
+                                stop = true; /* no progress: avoid spinning on malformed input */
+                }
+
+                bool keep = arena_persistent_refs || function_generation != generation;
+                arena_persistent_refs = saved_refs || arena_persistent_refs;
+                if (!keep)
+                        strewind(session_arena, checkpoint);
+                if (stop)
+                        break;
         }
         if (shell_exit_requested)
                 status = shell_exit_status;

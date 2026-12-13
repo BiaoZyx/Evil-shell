@@ -25,6 +25,16 @@ typedef struct starea_str {
 nodiscard STAREA_T * nonnull stnew(void);
 void stdestroy(STAREA_T * nonnull area);
 nodiscard void * nonnull stalloc(STAREA_T * nonnull area, size_t size);
+
+/* O(1) mark/release: rewind frees every block allocated after the checkpoint.
+   A checkpoint is invalidated by stflush() or stdestroy(). */
+typedef struct stcheckpoint_str {
+        STBLOCK_T * nonnull block;
+        uint8_t * nonnull top;
+} STCHECKPOINT_T;
+
+nodiscard STCHECKPOINT_T stcheckpoint(STAREA_T * nonnull area);
+void strewind(STAREA_T * nonnull area, STCHECKPOINT_T checkpoint);
 void stflush(STAREA_T * nonnull area);
 nodiscard void * nonnull stalignalloc(STAREA_T * nonnull area,
                                       size_t size,

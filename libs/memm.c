@@ -58,6 +58,33 @@ nodiscard void * nonnull stalloc(STAREA_T * nonnull area, size_t size) {
         return ptr;
 }
 
+STCHECKPOINT_T stcheckpoint(STAREA_T * nonnull area) {
+        STCHECKPOINT_T checkpoint = {
+            .block = area->lastblock,
+            .top   = area->lastblock->top,
+        };
+        return checkpoint;
+}
+
+void strewind(STAREA_T * nonnull area, STCHECKPOINT_T checkpoint) {
+        /* Ignore stale checkpoints (e.g. after stflush). */
+        STBLOCK_T *block = area->blocks;
+        while (block != NULL && block != checkpoint.block)
+                block = block->next;
+        if (block == NULL)
+                return;
+
+        STBLOCK_T *extra = checkpoint.block->next;
+        while (extra != NULL) {
+                STBLOCK_T *next = extra->next;
+                xfree(extra);
+                extra = next;
+        }
+        checkpoint.block->next = NULL;
+        checkpoint.block->top  = checkpoint.top;
+        area->lastblock        = checkpoint.block;
+}
+
 /* Note: 1 <= align <= 8 */
 nodiscard void * nonnull stalignalloc(STAREA_T * nonnull area,
                                       size_t size,
