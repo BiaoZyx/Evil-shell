@@ -6116,7 +6116,7 @@ static const char * const shell_builtin_names[] = {
     "alias",    "unalias", "hash",  "fc",    "builtin", "local",
     "declare",  "typeset", "shopt", "let",   "source",  "history",
     "pushd",    "popd",    "dirs",  "bind",  "mapfile", "readarray",
-    "disown",   "complete", "compgen",
+    "disown",   "complete", "compgen", "compopt",
 };
 
 typedef struct completion_spec {
@@ -6425,12 +6425,131 @@ static int complete_parse(size_t argc, char **argv, bool compgen_mode) {
         return 0;
 }
 
+static void completion_words(const char *line, size_t cursor, ARGV *words) {
+        const char *p = line;
+        const char *end = line + cursor;
+        while (p < end) {
+                while (p < end && (*p == ' ' || *p == '\t'))
+                        p++;
+                if (p >= end)
+                        break;
+                const char *start = p;
+                while (p < end && *p != ' ' && *p != '\t')
+                        p++;
+                argv_push(words, shell_strndup(start, (size_t)(p - start)));
+        }
+        if (cursor > 0 && (line[cursor - 1] == ' ' || line[cursor - 1] == '\t'))
+                argv_push(words, shell_strdup(""));
+}
+
+static void completion_set_array(const char *name, ARGV *items) {
+        (void)shellvar_make_array(name, false);
+        shellvar_array_clear(name);
+        for (size_t i = 0; i < items->len; i++) {
+                char key[32];
+                snprintf(key, sizeof(key), "%zu", i);
+                (void)shellvar_array_set(name, key, items->items[i]);
+        }
+}
+
+static bool completion_collect_cb(const char *key, const char *value, void *arg) {
+        (void)key;
+        argv_push(arg, shell_strdup(value == NULL ? "" : value));
+        return true;
+}
+
+bool evil_complete_spec(const char *line, size_t cursor,
+                        bool (*emit)(const char *name, void *arg), void *arg) {
+        ARGV words = {0};
+        ARGV candidates = {0};
+
+        completion_words(line, cursor, &words);
+        if (words.len < 2) {
+                argv_free(&words);
+                return false;
+        }
+        const char *command = words.items[0];
+        const char *current = words.items[words.len - 1];
+        const char *previous = words.len > 2 ? words.items[words.len - 2] : "";
+        COMPLETION_SPEC_T *spec = completion_find(command);
+        if (spec == NULL)
+                spec = completion_find(NULL);
+        if (spec == NULL) {
+                argv_free(&words);
+                return false;
+        }
+
+        if (strcmp(spec->kind, "wordlist") == 0) {
+                char *copy = shell_strdup(spec->value);
+                char *save = NULL;
+                const char *ifs = ifs_value();
+                for (char *word = strtok_r(copy, ifs, &save); word != NULL;
+                     word = strtok_r(NULL, ifs, &save)) {
+                        if (strncmp(word, current, strlen(current)) == 0)
+                                argv_push(&candidates, shell_strdup(word));
+                }
+                free(copy);
+        } else if (strcmp(spec->kind, "function") == 0) {
+                completion_set_array("COMP_WORDS", &words);
+                char number[32];
+                snprintf(number, sizeof(number), "%zu", words.len - 1);
+                shell_setenv("COMP_CWORD", number, 1);
+                shell_setenv("COMP_LINE", line, 1);
+                snprintf(number, sizeof(number), "%zu", cursor);
+                shell_setenv("COMP_POINT", number, 1);
+
+                char *saved_positional[256];
+                size_t saved_count = shell_positional_count;
+                memcpy(saved_positional, shell_positional, sizeof(saved_positional));
+                shell_positional[0] = (char *)command;
+                shell_positional[1] = (char *)current;
+                shell_positional[2] = (char *)previous;
+                shell_positional_count = 3;
+
+                BUF call;
+                buf_init(&call);
+                char *quoted = shell_quote_string(spec->value);
+                buf_append(&call, quoted);
+                free(quoted);
+                const char *args[3] = {command, current, previous};
+                for (size_t i = 0; i < 3; i++) {
+                        buf_putc(&call, ' ');
+                        quoted = shell_quote_string(args[i]);
+                        buf_append(&call, quoted);
+                        free(quoted);
+                }
+                (void)evil_shell_run_string(call.data);
+                free(call.data);
+                memcpy(shell_positional, saved_positional, sizeof(saved_positional));
+                shell_positional_count = saved_count;
+
+                shellvar_array_each("COMPREPLY", completion_collect_cb, &candidates);
+        } else if (strcmp(spec->kind, "action") == 0) {
+                compgen_action(spec->value, current, &candidates);
+        }
+
+        for (size_t i = 0; i < candidates.len; i++) {
+                if (!emit(candidates.items[i], arg))
+                        break;
+        }
+        argv_free(&candidates);
+        argv_free(&words);
+        return true;
+}
+
 static int builtin_complete(size_t argc, char **argv) {
         return complete_parse(argc, argv, false);
 }
 
 static int builtin_compgen(size_t argc, char **argv) {
         return complete_parse(argc, argv, true);
+}
+
+static int builtin_compopt(size_t argc, char **argv) {
+        /* Options affect the current completion in bash; accepted here. */
+        (void)argc;
+        (void)argv;
+        return 0;
 }
 
 static int builtin_alias(size_t argc, char ** argv) {
@@ -8406,6 +8525,7 @@ static int run_builtin(char ** argv, size_t argc) {
         if (strcmp(name, "disown") == 0) return builtin_disown(argc, argv);
         if (strcmp(name, "complete") == 0) return builtin_complete(argc, argv);
         if (strcmp(name, "compgen") == 0) return builtin_compgen(argc, argv);
+        if (strcmp(name, "compopt") == 0) return builtin_compopt(argc, argv);
         if (strcmp(name, "mapfile") == 0 || strcmp(name, "readarray") == 0)
                 return builtin_mapfile(argc, argv);
         if (strcmp(name, "local") == 0)

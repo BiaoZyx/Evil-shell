@@ -710,6 +710,9 @@ static void complete(EDIT * edit) {
                 if (option_get(OPT_COMPLETE_COMMAND))
                         evil_complete_command(
                             prefix, candidate_emit, &candidates);
+        } else if (evil_complete_spec(edit->data, edit->pos, candidate_emit,
+                                      &candidates)) {
+                /* programmable completion handled it */
         } else if (option_get(OPT_COMPLETE_PATH)) {
                 complete_path(prefix, &candidates);
         }

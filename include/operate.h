@@ -19,6 +19,10 @@ bool evil_shell_exit_requested(void);
 /* Release session arena and function definitions. */
 int evil_shell_shutdown(void);
 
+/* Programmable completion for a command line; returns false when no spec. */
+bool evil_complete_spec(const char *line, size_t cursor,
+                        bool (*emit)(const char *name, void *arg), void *arg);
+
 /* Custom key binding set by `bind -x`; NULL when unbound. */
 const char * evil_binding_lookup(int key);
 
