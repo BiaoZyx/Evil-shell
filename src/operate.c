@@ -1284,6 +1284,25 @@ static bool array_key_cb(const char * key, const char * value, void * arg) {
         return true;
 }
 
+typedef struct {
+        const char * prefix;
+        size_t len;
+        ARGV * out;
+} PREFIX_NAMES_T;
+
+static bool prefix_name_cb(const char * name, const char * value, void * arg) {
+        PREFIX_NAMES_T * ctx = arg;
+        (void)value;
+        if (strncmp(name, ctx->prefix, ctx->len) == 0)
+                argv_push(ctx->out, shell_strdup(name));
+        return true;
+}
+
+static void prefix_names(const char * prefix, ARGV * out) {
+        PREFIX_NAMES_T ctx = {.prefix = prefix, .len = strlen(prefix), .out = out};
+        shellvar_each(prefix_name_cb, &ctx);
+}
+
 static void array_keys(const char * name, ARGV * out) {
         if (strcmp(name, "PIPESTATUS") == 0)
                 materialize_pipestatus();
@@ -1530,6 +1549,27 @@ static char * render_word(const WORD_T * word) {
                                 buf_append(&out, result);
                                 free(result);
                                 free(operand);
+                                break;
+                        }
+                        case V_PREFIX_NAMES: {
+                                char *subscript = render_word_list(
+                                    element->data.var_word.words);
+                                ARGV names = {0};
+                                if (shellvar_is_array(name))
+                                        array_keys(name, &names);
+                                else
+                                        prefix_names(name, &names);
+                                const char * ifs = shellvar_get("IFS");
+                                char separator = subscript[0] == '@'
+                                                     ? ' '
+                                                     : (ifs == NULL ? ' ' : ifs[0]);
+                                for (size_t i = 0; i < names.len; i++) {
+                                        if (i != 0 && separator != '\0')
+                                                buf_putc(&out, separator);
+                                        buf_append(&out, names.items[i]);
+                                }
+                                argv_free(&names);
+                                free(subscript);
                                 break;
                         }
                         case V_ARRAY_KEYS: {
@@ -2608,7 +2648,8 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                                 free(inner);
                         } else if (element->sub_op == V_ARRAY ||
                                    element->sub_op == V_ARRAY_LEN ||
-                                   element->sub_op == V_ARRAY_KEYS) {
+                                   element->sub_op == V_ARRAY_KEYS ||
+                                   element->sub_op == V_PREFIX_NAMES) {
                                 char * subscript = render_word_list(
                                     element->data.var_word.words);
                                 if (element->sub_op == V_ARRAY_LEN) {
@@ -2635,10 +2676,16 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                                            strcmp(subscript, "*") == 0) {
                                         ARGV values = {0};
                                         bool star   = subscript[0] == '*';
-                                        if (element->sub_op == V_ARRAY_KEYS)
+                                        if (element->sub_op == V_ARRAY_KEYS) {
                                                 array_keys(name, &values);
-                                        else
+                                        } else if (element->sub_op == V_PREFIX_NAMES) {
+                                                if (shellvar_is_array(name))
+                                                        array_keys(name, &values);
+                                                else
+                                                        prefix_names(name, &values);
+                                        } else {
                                                 array_values(name, &values);
+                                        }
                                         if (quoted && star) {
                                                 const char * ifs =
                                                     shellvar_get("IFS");

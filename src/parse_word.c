@@ -675,7 +675,20 @@ static WORD_T * nullable parse_word_mode(INPUT * nonnull in,
                                         p = interior_end;
                                 }
 
-                                bool transform = false;
+                                bool prefix_names = false;
+                if (bang && !have_subscript && p < interior_end
+                    && (*p == '*' || *p == '@') && p + 1 == interior_end) {
+                        we->sub_op = V_PREFIX_NAMES;
+                        we->data.var_word.name = *wname;
+                        WORD_LIST_T *node = stalloc(st, sizeof(WORD_LIST_T));
+                        memset(node, 0, sizeof(*node));
+                        node->word.elements = we_literal(st, p, 1);
+                        we->data.var_word.words = node;
+                        prefix_names = true;
+                        p = interior_end;
+                }
+
+                bool transform = false;
                                 if (!have_subscript && !substring && !case_sub && p < interior_end
                                     && *p == '@' && p + 1 < interior_end) {
                                         we->sub_op = V_TRANSFORM;
@@ -712,7 +725,7 @@ static WORD_T * nullable parse_word_mode(INPUT * nonnull in,
                                         p        = interior_end;
                                 }
 
-                                if (have_subscript || substring || patsubst || case_sub || transform) {
+                                if (have_subscript || substring || patsubst || case_sub || transform || prefix_names) {
                                         /* stored in the union above */
                                 } else if (p < interior_end) {
                                         bool colon = false;
@@ -851,8 +864,8 @@ static WORD_T * nullable parse_word_mode(INPUT * nonnull in,
                                 if (bang) {
                                         if (have_subscript)
                                                 we->sub_op = V_ARRAY_KEYS;
-                                        else
-                                                we->sub_op = V_INDIRECT;
+                                                else if (!prefix_names)
+                                                        we->sub_op = V_INDIRECT;
                                 }
                                 break;
                         }
