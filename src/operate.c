@@ -4724,6 +4724,20 @@ static int builtin_exec(size_t argc, char ** argv) {
 
 static int builtin_wait(size_t argc, char ** argv) {
         int status = 0;
+        if (argc > 1 && strcmp(argv[1], "-n") == 0) {
+                int wait_status;
+                pid_t result;
+                do {
+                        result = waitpid(-1, &wait_status, 0);
+                } while (result == -1 && errno == EINTR);
+                if (result == -1)
+                        return 127;
+                if (WIFEXITED(wait_status))
+                        return WEXITSTATUS(wait_status);
+                if (WIFSIGNALED(wait_status))
+                        return 128 + WTERMSIG(wait_status);
+                return 1;
+        }
         if (argc == 1) {
                 for (;;) {
                         int child_status;
@@ -5788,6 +5802,7 @@ static const char * const shell_builtin_names[] = {
     "alias",    "unalias", "hash",  "fc",    "builtin", "local",
     "declare",  "typeset", "shopt", "let",   "source",  "history",
     "pushd",    "popd",    "dirs",  "bind",  "mapfile", "readarray",
+    "disown",
 };
 
 static int builtin_alias(size_t argc, char ** argv) {
@@ -7013,6 +7028,49 @@ static int builtin_mapfile(size_t argc, char ** argv) {
         return 0;
 }
 
+static int builtin_disown(size_t argc, char ** argv) {
+        bool all = false;
+        size_t index = 1;
+        for (; index < argc; index++) {
+                if (argv[index][0] != '-')
+                        break;
+                for (const char * o = argv[index] + 1; *o != '\0'; o++) {
+                        switch (*o) {
+                        case 'a': all = true; break;
+                        case 'h': case 'r': break;
+                        default:
+                                shell_error("disown: invalid option -%c", *o);
+                                return 2;
+                        }
+                }
+        }
+        if (all) {
+                while (shell_jobs != NULL)
+                        job_remove(shell_jobs);
+                return 0;
+        }
+        int status = 0;
+        if (index >= argc) {
+                SHELL_JOB_T * job = job_by_spec(NULL);
+                if (job == NULL) {
+                        shell_error("disown: no current job");
+                        return 1;
+                }
+                job_remove(job);
+                return 0;
+        }
+        for (; index < argc; index++) {
+                SHELL_JOB_T * job = job_by_spec(argv[index]);
+                if (job == NULL) {
+                        shell_error("disown: %s: no such job", argv[index]);
+                        status = 1;
+                } else {
+                        job_remove(job);
+                }
+        }
+        return status;
+}
+
 static bool builtin_name(const char * name) {
         for (size_t i = 0;
              i < sizeof(shell_builtin_names) / sizeof(shell_builtin_names[0]);
@@ -7717,6 +7775,7 @@ static int run_builtin(char ** argv, size_t argc) {
         if (strcmp(name, "popd") == 0) return builtin_popd(argc, argv);
         if (strcmp(name, "dirs") == 0) return builtin_dirs(argc, argv);
         if (strcmp(name, "bind") == 0) return builtin_bind(argc, argv);
+        if (strcmp(name, "disown") == 0) return builtin_disown(argc, argv);
         if (strcmp(name, "mapfile") == 0 || strcmp(name, "readarray") == 0)
                 return builtin_mapfile(argc, argv);
         if (strcmp(name, "local") == 0)
@@ -9259,6 +9318,15 @@ int evil_operate(COMMAND_T * command) {
         if (command == NULL) return last_status;
         if (shell_exit_requested) return last_status;
 
+        bool timed = (command->flags & CMD_TIME_PIPELINE) != 0;
+        struct timespec time_start = {0, 0};
+        struct rusage self_start = {0}, child_start = {0};
+        if (timed) {
+                clock_gettime(CLOCK_MONOTONIC, &time_start);
+                (void)getrusage(RUSAGE_SELF, &self_start);
+                (void)getrusage(RUSAGE_CHILDREN, &child_start);
+        }
+
         int saved_suppress   = errexit_suppressed;
         bool redirect_failed = false;
         if ((command->flags & CMD_INVERT_RETURN) != 0) errexit_suppressed++;
@@ -9311,6 +9379,24 @@ int evil_operate(COMMAND_T * command) {
             !shell_exit_requested) {
                 shell_exit_requested = true;
                 shell_exit_status    = status;
+        }
+        if (timed) {
+                struct timespec time_end;
+                struct rusage self_end = {0}, child_end = {0};
+                clock_gettime(CLOCK_MONOTONIC, &time_end);
+                (void)getrusage(RUSAGE_SELF, &self_end);
+                (void)getrusage(RUSAGE_CHILDREN, &child_end);
+                double elapsed = (double)(time_end.tv_sec - time_start.tv_sec)
+                               + (double)(time_end.tv_nsec - time_start.tv_nsec) / 1e9;
+                double user = (double)(self_end.ru_utime.tv_sec - self_start.ru_utime.tv_sec)
+                            + (double)(self_end.ru_utime.tv_usec - self_start.ru_utime.tv_usec) / 1e6
+                            + (double)(child_end.ru_utime.tv_sec - child_start.ru_utime.tv_sec)
+                            + (double)(child_end.ru_utime.tv_usec - child_start.ru_utime.tv_usec) / 1e6;
+                double sys = (double)(self_end.ru_stime.tv_sec - self_start.ru_stime.tv_sec)
+                           + (double)(self_end.ru_stime.tv_usec - self_start.ru_stime.tv_usec) / 1e6
+                           + (double)(child_end.ru_stime.tv_sec - child_start.ru_stime.tv_sec)
+                           + (double)(child_end.ru_stime.tv_usec - child_start.ru_stime.tv_usec) / 1e6;
+                fprintf(stderr, "real %.3f\nuser %.3f\nsys %.3f\n", elapsed, user, sys);
         }
         trap_run_pending();
         return status;
