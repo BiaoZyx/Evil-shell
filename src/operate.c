@@ -6001,6 +6001,8 @@ static bool * option_by_flag(char flag) {
                 return &opt_errexit;
         case 'f':
                 return &opt_noglob;
+        case 'H':
+                return &shop_histexpand;
         case 'm':
                 return &opt_monitor;
         case 'n':
