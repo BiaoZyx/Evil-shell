@@ -6116,8 +6116,322 @@ static const char * const shell_builtin_names[] = {
     "alias",    "unalias", "hash",  "fc",    "builtin", "local",
     "declare",  "typeset", "shopt", "let",   "source",  "history",
     "pushd",    "popd",    "dirs",  "bind",  "mapfile", "readarray",
-    "disown",
+    "disown",   "complete", "compgen",
 };
+
+typedef struct completion_spec {
+        char *command;
+        char *kind; /* function, wordlist, action */
+        char *value;
+        struct completion_spec *next;
+} COMPLETION_SPEC_T;
+
+static COMPLETION_SPEC_T *completion_specs;
+
+static COMPLETION_SPEC_T * completion_find(const char * command) {
+        for (COMPLETION_SPEC_T *spec = completion_specs; spec != NULL; spec = spec->next) {
+                if ((command == NULL && spec->command == NULL)
+                    || (command != NULL && spec->command != NULL
+                        && strcmp(spec->command, command) == 0))
+                        return spec;
+        }
+        return NULL;
+}
+
+static void completion_remove(const char * command) {
+        COMPLETION_SPEC_T **link = &completion_specs;
+        while (*link != NULL) {
+                COMPLETION_SPEC_T *spec = *link;
+                if ((command == NULL && spec->command == NULL)
+                    || (command != NULL && spec->command != NULL
+                        && strcmp(spec->command, command) == 0)) {
+                        *link = spec->next;
+                        free(spec->command);
+                        free(spec->kind);
+                        free(spec->value);
+                        free(spec);
+                        return;
+                }
+                link = &spec->next;
+        }
+}
+
+static void completion_set(const char * command, const char * kind, const char * value) {
+        COMPLETION_SPEC_T *spec = completion_find(command);
+        if (spec == NULL) {
+                spec = mem_alloc(sizeof(*spec));
+                memset(spec, 0, sizeof(*spec));
+                spec->command = command == NULL ? NULL : shell_strdup(command);
+                spec->next = completion_specs;
+                completion_specs = spec;
+        }
+        free(spec->kind);
+        free(spec->value);
+        spec->kind = shell_strdup(kind);
+        spec->value = shell_strdup(value);
+}
+
+static void completion_print_one(COMPLETION_SPEC_T *spec) {
+        fputs("complete ", stdout);
+        if (strcmp(spec->kind, "function") == 0)
+                printf("-F %s", spec->value);
+        else if (strcmp(spec->kind, "wordlist") == 0) {
+                char *quoted = shell_quote_string(spec->value);
+                printf("-W %s", quoted);
+                free(quoted);
+        }
+        else
+                printf("-A %s", spec->value);
+        if (spec->command != NULL)
+                printf(" %s", spec->command);
+        putchar('\n');
+}
+
+typedef struct {
+        const char *prefix;
+        size_t prefix_len;
+        ARGV *out;
+} COMPGEN_CTX;
+
+static bool compgen_var_cb(const char * name, const char * value, void * arg) {
+        COMPGEN_CTX *ctx = arg;
+        (void)value;
+        if (strncmp(name, ctx->prefix, ctx->prefix_len) == 0)
+                argv_push(ctx->out, shell_strdup(name));
+        return true;
+}
+
+static bool compgen_export_cb(const char * name, const char * value, void * arg) {
+        COMPGEN_CTX *ctx = arg;
+        (void)value;
+        if (shellvar_is_exported(name)
+            && strncmp(name, ctx->prefix, ctx->prefix_len) == 0)
+                argv_push(ctx->out, shell_strdup(name));
+        return true;
+}
+
+static void compgen_path(const char *prefix, bool directories_only, ARGV *out) {
+        const char *slash = strrchr(prefix, '/');
+        char *dir = slash == NULL ? shell_strdup("")
+                                 : shell_strndup(prefix, (size_t)(slash - prefix) + 1);
+        const char *base = slash == NULL ? prefix : slash + 1;
+        const char *open_path = dir[0] == '\0' ? "." : dir;
+        DIR *directory = opendir(open_path);
+        if (directory == NULL) {
+                free(dir);
+                return;
+        }
+        size_t base_len = strlen(base);
+        struct dirent *entry;
+        while ((entry = readdir(directory)) != NULL) {
+                if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+                        continue;
+                if (strncmp(entry->d_name, base, base_len) != 0)
+                        continue;
+                BUF full;
+                buf_init(&full);
+                buf_append(&full, dir);
+                buf_append(&full, entry->d_name);
+                struct stat info;
+                bool is_dir = stat(full.data, &info) == 0 && S_ISDIR(info.st_mode);
+                if (!directories_only || is_dir)
+                        argv_push(out, buf_steal(&full));
+                else
+                        free(full.data);
+        }
+        closedir(directory);
+        free(dir);
+}
+
+static bool compgen_command_emit(const char *name, void *arg) {
+        COMPGEN_CTX *ctx = arg;
+        argv_push(ctx->out, shell_strdup(name));
+        return true;
+}
+
+static void compgen_action(const char *action, const char *prefix, ARGV *out) {
+        COMPGEN_CTX ctx = {.prefix = prefix, .prefix_len = strlen(prefix), .out = out};
+
+        if (strcmp(action, "command") == 0) {
+                evil_complete_command(prefix, compgen_command_emit, &ctx);
+        } else if (strcmp(action, "builtin") == 0) {
+                for (size_t i = 0; i < sizeof(shell_builtin_names) / sizeof(shell_builtin_names[0]); i++)
+                        if (strncmp(shell_builtin_names[i], prefix, ctx.prefix_len) == 0)
+                                argv_push(out, shell_strdup(shell_builtin_names[i]));
+        } else if (strcmp(action, "function") == 0) {
+                for (SHELL_FUNCTION_T *fn = shell_functions; fn != NULL; fn = fn->next)
+                        if (strncmp(fn->name, prefix, ctx.prefix_len) == 0)
+                                argv_push(out, shell_strdup(fn->name));
+        } else if (strcmp(action, "alias") == 0) {
+                for (const char *name = NULL; (name = alias_next_name(name)) != NULL;)
+                        if (strncmp(name, prefix, ctx.prefix_len) == 0)
+                                argv_push(out, shell_strdup(name));
+        } else if (strcmp(action, "variable") == 0) {
+                shellvar_each(compgen_var_cb, &ctx);
+        } else if (strcmp(action, "export") == 0) {
+                shellvar_each(compgen_export_cb, &ctx);
+        } else if (strcmp(action, "file") == 0) {
+                compgen_path(prefix, false, out);
+        } else if (strcmp(action, "directory") == 0) {
+                compgen_path(prefix, true, out);
+        } else if (strcmp(action, "keyword") == 0) {
+                static const char *const keywords[] = {
+                    "if", "then", "else", "elif", "fi", "case", "esac", "for", "select",
+                    "while", "until", "do", "done", "in", "function", "time", "coproc",
+                };
+                for (size_t i = 0; i < sizeof(keywords) / sizeof(keywords[0]); i++)
+                        if (strncmp(keywords[i], prefix, ctx.prefix_len) == 0)
+                                argv_push(out, shell_strdup(keywords[i]));
+        } else if (strcmp(action, "signal") == 0) {
+                for (size_t i = 0; i < sizeof(signal_names) / sizeof(signal_names[0]); i++)
+                        if (strncmp(signal_names[i].name, prefix, ctx.prefix_len) == 0)
+                                argv_push(out, shell_strdup(signal_names[i].name));
+        } else if (strcmp(action, "shopt") == 0) {
+                for (size_t i = 0; i < sizeof(shopt_entries) / sizeof(shopt_entries[0]); i++)
+                        if (strncmp(shopt_entries[i].name, prefix, ctx.prefix_len) == 0)
+                                argv_push(out, shell_strdup(shopt_entries[i].name));
+        } else if (strcmp(action, "arrayvar") == 0) {
+                shellvar_each(compgen_var_cb, &ctx);
+        }
+}
+
+static const char * completion_action_from_letter(char letter) {
+        switch (letter) {
+        case 'c': return "command";
+        case 'b': return "builtin";
+        case 'a': return "alias";
+        case 'f': return "file";
+        case 'd': return "directory";
+        case 'v': return "variable";
+        case 'e': return "export";
+        case 'k': return "keyword";
+        case 's': return "signal";
+        default: return NULL;
+        }
+}
+
+static int complete_parse(size_t argc, char **argv, bool compgen_mode) {
+        const char *kind = NULL;
+        const char *value = NULL;
+        const char *wordlist = NULL;
+        bool print = false;
+        bool remove = false;
+        ARGV commands = {0};
+        ARGV generated = {0};
+
+        for (size_t i = 1; i < argc; i++) {
+                const char *arg = argv[i];
+                if (arg[0] == '-' && arg[1] != '\0') {
+                        for (size_t pos = 1; arg[pos] != '\0'; pos++) {
+                                char letter = arg[pos];
+                                const char *needs = NULL;
+                                if (strchr("FWAoSPXG", letter) != NULL) {
+                                        if (arg[pos + 1] != '\0') {
+                                                needs = arg + pos + 1;
+                                                pos = strlen(arg);
+                                        } else if (i + 1 < argc) {
+                                                needs = argv[++i];
+                                        } else {
+                                                shell_error("%s: -%c requires an argument",
+                                                            compgen_mode ? "compgen" : "complete",
+                                                            letter);
+                                                return 2;
+                                        }
+                                }
+                                switch (letter) {
+                                case 'F': kind = "function"; value = needs; break;
+                                case 'W': kind = "wordlist"; value = needs; wordlist = needs; break;
+                                case 'A': kind = "action"; value = needs; break;
+                                case 'p': print = true; break;
+                                case 'r': remove = true; break;
+                                case 'o': case 'S': case 'P': case 'X': case 'G': break;
+                                default: {
+                                        const char *action = completion_action_from_letter(letter);
+                                        if (action != NULL) {
+                                                kind = "action";
+                                                value = action;
+                                        }
+                                        break;
+                                }
+                                }
+                        }
+                } else {
+                        argv_push(&commands, shell_strdup(arg));
+                }
+        }
+
+        if (compgen_mode) {
+                const char *prefix = commands.len > 0 ? commands.items[0] : "";
+                if (wordlist != NULL) {
+                        char *copy = shell_strdup(wordlist);
+                        char *save = NULL;
+                        for (char *word = strtok_r(copy, ifs_value(), &save); word != NULL;
+                             word = strtok_r(NULL, ifs_value(), &save))
+                                if (strncmp(word, prefix, strlen(prefix)) == 0)
+                                        argv_push(&generated, shell_strdup(word));
+                        free(copy);
+                }
+                if (kind != NULL && strcmp(kind, "action") == 0)
+                        compgen_action(value, prefix, &generated);
+                for (size_t i = 0; i < generated.len; i++) {
+                        bool duplicate = false;
+                        for (size_t j = 0; j < i; j++) {
+                                if (strcmp(generated.items[j], generated.items[i]) == 0) {
+                                        duplicate = true;
+                                        break;
+                                }
+                        }
+                        if (!duplicate)
+                                puts(generated.items[i]);
+                }
+                argv_free(&commands);
+                argv_free(&generated);
+                return 0;
+        }
+
+        if (remove) {
+                if (commands.len == 0) {
+                        while (completion_specs != NULL)
+                                completion_remove(completion_specs->command);
+                } else {
+                        for (size_t i = 0; i < commands.len; i++)
+                                completion_remove(commands.items[i]);
+                }
+                argv_free(&commands);
+                return 0;
+        }
+        if (kind != NULL) {
+                if (commands.len == 0) {
+                        completion_set(NULL, kind, value);
+                } else {
+                        for (size_t i = 0; i < commands.len; i++)
+                                completion_set(commands.items[i], kind, value);
+                }
+        } else {
+                bool list_all = commands.len == 0;
+                for (COMPLETION_SPEC_T *spec = completion_specs; spec != NULL; spec = spec->next) {
+                        bool wanted = list_all || print;
+                        for (size_t i = 0; wanted && i < commands.len; i++) {
+                                if ((spec->command == NULL && strcmp(commands.items[i], "-D") == 0)
+                                    || (spec->command != NULL
+                                        && strcmp(spec->command, commands.items[i]) == 0))
+                                        wanted = true;
+                        }
+                        if (list_all || (print && wanted))
+                                completion_print_one(spec);
+                }
+        }
+        argv_free(&commands);
+        return 0;
+}
+
+static int builtin_complete(size_t argc, char **argv) {
+        return complete_parse(argc, argv, false);
+}
+
+static int builtin_compgen(size_t argc, char **argv) {
+        return complete_parse(argc, argv, true);
+}
 
 static int builtin_alias(size_t argc, char ** argv) {
         if (argc == 1) {
@@ -8090,6 +8404,8 @@ static int run_builtin(char ** argv, size_t argc) {
         if (strcmp(name, "dirs") == 0) return builtin_dirs(argc, argv);
         if (strcmp(name, "bind") == 0) return builtin_bind(argc, argv);
         if (strcmp(name, "disown") == 0) return builtin_disown(argc, argv);
+        if (strcmp(name, "complete") == 0) return builtin_complete(argc, argv);
+        if (strcmp(name, "compgen") == 0) return builtin_compgen(argc, argv);
         if (strcmp(name, "mapfile") == 0 || strcmp(name, "readarray") == 0)
                 return builtin_mapfile(argc, argv);
         if (strcmp(name, "local") == 0)
