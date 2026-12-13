@@ -19,6 +19,9 @@ bool evil_shell_exit_requested(void);
 /* Release session arena and function definitions. */
 int evil_shell_shutdown(void);
 
+/* Read a shopt option (false when unknown). */
+bool evil_shopt_get(const char *name);
+
 /* Programmable completion for a command line; returns false when no spec. */
 bool evil_complete_spec(const char *line, size_t cursor,
                         bool (*emit)(const char *name, void *arg), void *arg);

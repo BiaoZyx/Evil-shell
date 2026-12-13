@@ -597,11 +597,19 @@ static void print_quoted(const char * value) {
 }
 
 static void print_declare_var(SHELL_VAR_T * var) {
-        printf("declare -%s%s %s",
+        printf("declare -%s%s%s %s",
                var->exported ? "x" : "",
                var->readonly ? "r" : "",
+               var->is_array ? (var->is_assoc ? "A" : "a") : "",
                var->name);
-        if (var->value != NULL) {
+        if (var->is_array) {
+                fputs("=(", stdout);
+                for (size_t i = 0; i < var->elem_count; i++) {
+                        printf("[%s]=\"%s\" ", var->elems[i].key,
+                               var->elems[i].value == NULL ? "" : var->elems[i].value);
+                }
+                fputs(")", stdout);
+        } else if (var->value != NULL) {
                 fputs("=\"", stdout);
                 for (const char * p = var->value; *p != '\0'; p++) {
                         if (*p == '"' || *p == '\\' || *p == '$' || *p == '`')

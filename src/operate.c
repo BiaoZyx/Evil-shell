@@ -224,6 +224,7 @@ static bool shop_expand_aliases = true, shop_histappend, shop_checkwinsize;
 static bool shop_interactive_comments = true, shop_progcomp = true;
 static bool shop_sourcepath = true, shop_histexpand, shop_cmdhist = true;
 static bool shop_promptvars = true, shop_promptescape = true;
+static bool shop_autocd, shop_cdspell;
 static bool expansion_failed;
 
 typedef struct {
@@ -249,6 +250,8 @@ static SHOPT_ENTRY_T shopt_entries[] = {
     {"cmdhist",              &shop_cmdhist             },
     {"promptvars",           &shop_promptvars          },
     {"promptescape",         &shop_promptescape        },
+    {"autocd",               &shop_autocd              },
+    {"cdspell",              &shop_cdspell             },
 };
 static bool exec_persist_redirs;
 static int last_capture_status;
@@ -4937,7 +4940,7 @@ static int builtin_dot(size_t argc, char ** argv) {
         }
 
         char * found = NULL;
-        if (strchr(argv[1], '/') == NULL) {
+        if (strchr(argv[1], '/') == NULL && shop_sourcepath) {
                 const char * path  = shellvar_get("PATH");
                 const char * start = path == NULL ? "/usr/bin:/bin" : path;
                 for (;;) {
@@ -7011,6 +7014,13 @@ static int builtin_declare(size_t argc, char ** argv, bool is_local) {
                                 readonly_it,
                                 array_flag,
                                 assoc_flag);
+}
+
+static SHOPT_ENTRY_T * shopt_find(const char * name);
+
+bool evil_shopt_get(const char * name) {
+        SHOPT_ENTRY_T * entry = shopt_find(name);
+        return entry != NULL && *entry->value;
 }
 
 static SHOPT_ENTRY_T * shopt_find(const char * name) {
@@ -9106,6 +9116,14 @@ static int run_simple(COMMAND_T * command) {
                         status = run_function(function, argc, argv);
                 } else if (builtin_name(argv[0])) {
                         status = run_builtin(argv, argc);
+                } else if (shop_autocd && argc == 1) {
+                        struct stat info;
+                        if (stat(argv[0], &info) == 0 && S_ISDIR(info.st_mode)) {
+                                char *cd_args[] = {"cd", argv[0], NULL};
+                                status = builtin_cd(2, cd_args);
+                        } else {
+                                status = run_external(argv);
+                        }
                 } else {
                         status = run_external(argv);
                 }
@@ -9539,6 +9557,8 @@ static int cond_tokenize(const char * expression, COND_TOKEN_T ** out) {
         TOKEN_T ctx[5];
         size_t cap = 16, len = 0;
         COND_TOKEN_T * list = mem_alloc(cap * sizeof(*list));
+        bool expect_regex = false;
+        bool regex_started = false;
 
         memset(ctx, 0, sizeof(ctx));
         for (;;) {
@@ -9566,6 +9586,34 @@ static int cond_tokenize(const char * expression, COND_TOKEN_T ** out) {
                         pattern = shell_strndup(t->start,
                                                 (size_t)(t->end - t->start));
                 }
+                bool logical = strcmp(text, "&&") == 0 || strcmp(text, "||") == 0;
+                if (expect_regex && !logical) {
+                        if (!regex_started) {
+                                if (len == cap) {
+                                        cap *= 2;
+                                        list = mem_realloc(list, cap * sizeof(*list));
+                                }
+                                list[len].text = text;
+                                list[len].pattern = pattern;
+                                list[len].quoted = quoted;
+                                len++;
+                                regex_started = true;
+                        } else {
+                                COND_TOKEN_T *last = &list[len - 1];
+                                size_t old_len = strlen(last->text);
+                                size_t add_len = strlen(text);
+                                last->text = mem_realloc(last->text, old_len + add_len + 1);
+                                memcpy(last->text + old_len, text, add_len + 1);
+                                old_len = strlen(last->pattern);
+                                last->pattern = mem_realloc(last->pattern, old_len + add_len + 1);
+                                memcpy(last->pattern + old_len, text, add_len + 1);
+                                free(text);
+                                free(pattern);
+                        }
+                        continue;
+                }
+                expect_regex = false;
+                regex_started = false;
                 if (len == cap) {
                         cap *= 2;
                         list = mem_realloc(list, cap * sizeof(*list));
@@ -9574,6 +9622,8 @@ static int cond_tokenize(const char * expression, COND_TOKEN_T ** out) {
                 list[len].pattern = pattern;
                 list[len].quoted  = quoted;
                 len++;
+                if (strcmp(text, "=~") == 0)
+                        expect_regex = true;
         }
         stdestroy(arena);
         *out = list;
@@ -9646,7 +9696,21 @@ static bool cond_eval_binary(const COND_TOKEN_T * left,
                 regex_t regex;
                 bool matched = false;
                 if (regcomp(&regex, right->text, REG_EXTENDED) == 0) {
-                        matched = regexec(&regex, left->text, 0, NULL, 0) == 0;
+                        regmatch_t groups[10];
+                        matched = regexec(&regex, left->text, 10, groups, 0) == 0;
+                        if (matched) {
+                                (void)shellvar_make_array("BASH_REMATCH", false);
+                                shellvar_array_clear("BASH_REMATCH");
+                                for (int i = 0; i < 10 && groups[i].rm_so >= 0; i++) {
+                                        char key[16];
+                                        char *piece = shell_strndup(
+                                            left->text + groups[i].rm_so,
+                                            (size_t)(groups[i].rm_eo - groups[i].rm_so));
+                                        snprintf(key, sizeof(key), "%d", i);
+                                        (void)shellvar_array_set("BASH_REMATCH", key, piece);
+                                        free(piece);
+                                }
+                        }
                         regfree(&regex);
                 }
                 return matched;

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 extern char ** environ;
@@ -175,7 +176,21 @@ static bool needs_more_input(const char * text) {
         return depth > 0 || need;
 }
 
+static void update_window_size(void) {
+        if (!evil_shopt_get("checkwinsize") || !isatty(STDIN_FILENO))
+                return;
+        struct winsize size;
+        if (ioctl(STDIN_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_row > 0) {
+                char buffer[16];
+                snprintf(buffer, sizeof(buffer), "%u", size.ws_row);
+                (void)shellvar_set("LINES", buffer);
+                snprintf(buffer, sizeof(buffer), "%u", size.ws_col);
+                (void)shellvar_set("COLUMNS", buffer);
+        }
+}
+
 static char * read_command_line(void) {
+        update_window_size();
         const char * prompt_command = shellvar_get("PROMPT_COMMAND");
         if (prompt_command != NULL && prompt_command[0] != '\0')
                 (void)evil_shell_run_string(prompt_command);
