@@ -206,8 +206,10 @@ parse_word_mode(INPUT *nonnull in, TOKEN_T *nonnull ctx, STAREA_T *nonnull st, i
             word->flags |= WE_F_QUOTED;
 
         /* unquoted separator → word end */
+        bool process_sub = (c == '<' || c == '>') && in->cursor + 1 < in->end
+                        && in->cursor[1] == '(';
         if (!in_quote) {
-            if (mode == WORD_NORMAL && is_sep(c))
+            if (!process_sub && mode == WORD_NORMAL && is_sep(c))
                 break;
             if ((mode == WORD_PARAM || mode == WORD_PARAM_DQ)
                 && (c == ' ' || c == '\t' || c == '\n'))
@@ -713,6 +715,43 @@ parse_word_mode(INPUT *nonnull in, TOKEN_T *nonnull ctx, STAREA_T *nonnull st, i
                 in->cursor++;
                 we = we_literal(st, "~", 1);
             }
+            break;
+        }
+
+        case '<':
+        case '>': {
+            if (process_sub && !in_quote && !heredoc) {
+                bool input = c == '<';
+                in->cursor += 2; /* <( or >( */
+                const char *cs = in->cursor;
+                INPUT inner = {.source = cs, .cursor = cs, .end = in->end};
+                TOKEN_T ictx[5];
+                COMMAND_T *inner_cmd = parse_main(&inner, ictx, st);
+                const char *close = inner.cursor;
+                for (;;) {
+                    while (close < in->end
+                           && (*close == ' ' || *close == '\t' || *close == '\n'))
+                        close++;
+                    if (close < in->end && *close == '#') {
+                        while (close < in->end && *close != '\n')
+                            close++;
+                        continue;
+                    }
+                    break;
+                }
+                if (close < in->end && *close == ')') {
+                    we = we_alloc(st, WE_PROCFIL);
+                    we->data.procsub.input = input;
+                    we->data.procsub.cmd = inner_cmd;
+                    in->cursor = close + 1;
+                } else {
+                    word_error = true;
+                    in->cursor = in->end;
+                }
+                break;
+            }
+            we = we_literal(st, in->cursor, 1);
+            in->cursor++;
             break;
         }
 

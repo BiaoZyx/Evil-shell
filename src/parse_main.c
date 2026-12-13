@@ -149,12 +149,12 @@ static bool is_ws(char c) {
 }
 
 /* Raw word scanning. Keep quotes/escapes in the slice; parse_word() decodes them. */
-static void scan_dollar_paren_raw(INPUT * nonnull in) {
+static void scan_paren_group_raw(INPUT * nonnull in) {
         int depth = 1;
         int case_depth = 0;
         int quote = 0;
 
-        in->cursor += 2; /* $( */
+        in->cursor++; /* ( */
         while (in->cursor < in->end && depth > 0) {
                 char c = *in->cursor;
 
@@ -209,6 +209,11 @@ static void scan_dollar_paren_raw(INPUT * nonnull in) {
                 }
                 in->cursor++;
         }
+}
+
+static void scan_dollar_paren_raw(INPUT * nonnull in) {
+        in->cursor++; /* $ */
+        scan_paren_group_raw(in);
 }
 
 static void scan_dollar_brace_raw(INPUT * nonnull in) {
@@ -298,6 +303,12 @@ static void scan_word_raw(INPUT * nonnull in) {
                                 in->cursor += 2;
                                 continue;
                         }
+                        if ((c == '<' || c == '>') && in->cursor + 1 < in->end
+                            && in->cursor[1] == '(') {
+                                in->cursor++; /* < or > */
+                                scan_paren_group_raw(in);
+                                continue;
+                        }
                         if (is_ws(c) || c == '\n' || c == '|' || c == '&'
                             || c == ';' || c == '(' || c == ')' || c == '<'
                             || c == '>')
@@ -377,6 +388,10 @@ again:
                 tok->end  = tok->start + 1;
                 return tok;
         }
+        if ((c == '<' || c == '>') && in->cursor + 1 < in->end
+            && in->cursor[1] == '(')
+                goto word; /* process substitution, not a redirection */
+
         switch (c) {
         case ';':
                 in->cursor++;

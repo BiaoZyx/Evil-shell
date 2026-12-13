@@ -14,7 +14,7 @@ typedef struct command_str COMMAND_T;/* WE_CMDSUBST */
 /* ── 枚举 ── */
 
 typedef enum we_type {
-    WE_LITERAL, WE_VAR, WE_CMDSUBST, WE_ARITH, WE_TILDE, WE_ARRAY,
+    WE_LITERAL, WE_VAR, WE_CMDSUBST, WE_ARITH, WE_TILDE, WE_ARRAY, WE_PROCFIL,
 } WE_TYPE;
 
 typedef enum var_subop {
@@ -90,6 +90,7 @@ struct we_s {
         WE_T *nullable arith;                      /* WE_ARITH */
         char *nullable prefix;                     /* WE_TILDE */
         struct { WORD_T name; struct word_list_s *nullable words; } array; /* WE_ARRAY */
+        struct { COMMAND_T *nullable cmd; bool input; } procsub;          /* WE_PROCFIL */
     } data;
 };
 

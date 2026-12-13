@@ -1219,6 +1219,80 @@ static void array_join(BUF *out, const char *name, char separator) {
         argv_free(&values);
 }
 
+typedef struct procfile_entry {
+        int fd;
+        struct procfile_entry *next;
+} PROCFILE_ENTRY_T;
+
+static PROCFILE_ENTRY_T *procfile_entries;
+
+static void procfile_add(int fd) {
+        PROCFILE_ENTRY_T *entry = mem_alloc(sizeof(*entry));
+        entry->fd = fd;
+        entry->next = procfile_entries;
+        procfile_entries = entry;
+}
+
+static void procfile_close_all(void) {
+        while (procfile_entries != NULL) {
+                PROCFILE_ENTRY_T *next = procfile_entries->next;
+                close(procfile_entries->fd);
+                free(procfile_entries);
+                procfile_entries = next;
+        }
+}
+
+static char *make_procsub(COMMAND_T *cmd, bool input) {
+        int fds[2];
+        if (pipe(fds) == -1) {
+                shell_error("pipe: %s", strerror(errno));
+                return shell_strdup("");
+        }
+        pid_t pid = fork();
+        if (pid == -1) {
+                close(fds[0]);
+                close(fds[1]);
+                return shell_strdup("");
+        }
+        if (pid == 0) {
+                /* Double fork so the shell never has to wait for the process
+                   substitution. */
+                pid_t grandchild = fork();
+                if (grandchild != 0)
+                        _exit(0);
+                job_handoff_suppressed = true;
+                traps_reset_in_child();
+                if (input) {
+                        if (dup2(fds[1], STDOUT_FILENO) == -1)
+                                _exit(1);
+                } else {
+                        if (dup2(fds[0], STDIN_FILENO) == -1)
+                                _exit(1);
+                }
+                close(fds[0]);
+                close(fds[1]);
+                int status = cmd == NULL ? 0 : evil_operate(cmd);
+                fflush(NULL);
+                _exit(status);
+        }
+        (void)waitpid(pid, NULL, 0); /* reap the intermediate child */
+        int keep;
+        if (input) {
+                close(fds[1]);
+                keep = fds[0];
+        } else {
+                close(fds[0]);
+                keep = fds[1];
+        }
+        procfile_add(keep);
+        char path[64];
+        if (access("/dev/fd", F_OK) == 0)
+                snprintf(path, sizeof(path), "/dev/fd/%d", keep);
+        else
+                snprintf(path, sizeof(path), "/proc/self/fd/%d", keep);
+        return shell_strdup(path);
+}
+
 static char *render_word(const WORD_T *word) {
         BUF out;
 
@@ -1463,6 +1537,19 @@ static char *render_word(const WORD_T *word) {
                         else
                                 shell_error("unsupported arithmetic expression");
                         break;
+                case WE_PROCFIL: {
+                        char *path = make_procsub(element->data.procsub.cmd,
+                                                  element->data.procsub.input);
+                        buf_append(&out, path);
+                        free(path);
+                        break;
+                }
+                case WE_ARRAY: {
+                        char *name = render_word(&element->data.array.name);
+                        buf_append(&out, name);
+                        free(name);
+                        break;
+                }
                 case WE_TILDE: {
                         if (element->data.prefix != NULL) {
                                 struct passwd *user = getpwnam(element->data.prefix);
@@ -1727,6 +1814,19 @@ static void expand_word_masked(const WORD_T *word, BUF *text, BUF *mask,
                                 append_arithmetic(&number, element->data.arith->data.literal);
                         masked_append(text, mask, number.data, quoted);
                         free(number.data);
+                        break;
+                }
+                case WE_PROCFIL: {
+                        char *path = make_procsub(element->data.procsub.cmd,
+                                                  element->data.procsub.input);
+                        masked_append(text, mask, path, true);
+                        free(path);
+                        break;
+                }
+                case WE_ARRAY: {
+                        char *name = render_word(&element->data.array.name);
+                        masked_append(text, mask, name, true);
+                        free(name);
                         break;
                 }
                 case WE_TILDE: {
@@ -2340,6 +2440,16 @@ static void expand_word_argv(const WORD_T *word, ARGV *argv) {
                         append_split(&fields, &current, &pattern, number.data, quoted, ifs,
                                      &keep_empty);
                         free(number.data);
+                        break;
+                }
+                case WE_ARRAY:
+                        break;
+                case WE_PROCFIL: {
+                        char *path = make_procsub(element->data.procsub.cmd,
+                                                  element->data.procsub.input);
+                        buf_append(&current, path);
+                        pattern_append(&pattern, path, true);
+                        free(path);
                         break;
                 }
                 case WE_TILDE: {
@@ -7825,6 +7935,7 @@ int evil_operate(COMMAND_T *command) {
 /* ── parsing and session setup ── */
 
 static STAREA_T *session_arena;
+static int run_string_depth;
 
 static char *arena_strdup(const char *text) {
         size_t len = strlen(text) + 1;
@@ -7899,6 +8010,7 @@ int evil_shell_run_string(const char *source) {
                 return 0;
         if (shell_pid == 0)
                 shell_pid = getpid();
+        run_string_depth++;
         if (shell_exit_requested)
                 return shell_exit_status;
         if (session_arena == NULL)
@@ -7953,5 +8065,8 @@ int evil_shell_run_string(const char *source) {
         if (shell_exit_requested)
                 status = shell_exit_status;
         free(ctx);
+        if (run_string_depth == 1)
+                procfile_close_all();
+        run_string_depth--;
         return status;
 }
