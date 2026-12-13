@@ -202,6 +202,7 @@ static bool opt_emacs = true;
 static bool opt_vi;
 static bool opt_ignoreeof;
 static bool opt_xpg_echo;
+static bool opt_posix;
 
 static bool shell_interactive;
 
@@ -466,6 +467,7 @@ static void append_var(BUF *out, const char *name) {
                 return;
         }
         if (strcmp(name, "-") == 0) {
+                if (shell_interactive) buf_putc(out, 'i');
                 if (opt_allexport) buf_putc(out, 'a');
                 if (opt_notify) buf_putc(out, 'b');
                 if (opt_noclobber) buf_putc(out, 'C');
@@ -540,6 +542,7 @@ static const char *lookup_var(const char *name, char *scratch, size_t cap) {
         if (strcmp(name, "-") == 0) {
                 size_t used = 0;
                 scratch[0] = '\0';
+                if (shell_interactive) scratch[used++] = 'i';
                 if (opt_allexport) scratch[used++] = 'a';
                 if (opt_notify) scratch[used++] = 'b';
                 if (opt_noclobber) scratch[used++] = 'C';
@@ -4650,6 +4653,7 @@ static bool *option_value(const char *name) {
         if (strcmp(name, "vi") == 0) return &opt_vi;
         if (strcmp(name, "ignoreeof") == 0) return &opt_ignoreeof;
         if (strcmp(name, "xpg_echo") == 0) return &opt_xpg_echo;
+        if (strcmp(name, "posix") == 0) return &opt_posix;
         return NULL;
 }
 
@@ -4673,7 +4677,7 @@ static const struct { const char *name; char flag; } option_names[] = {
     {"allexport", 'a'}, {"errexit", 'e'}, {"monitor", 'm'}, {"noclobber", 'C'},
     {"noexec", 'n'},    {"noglob", 'f'},  {"notify", 'b'},  {"nounset", 'u'},
     {"verbose", 'v'},   {"xtrace", 'x'},  {"pipefail", 0},  {"emacs", 0},
-    {"vi", 0},         {"ignoreeof", 0}, {"xpg_echo", 0},
+    {"vi", 0},         {"ignoreeof", 0}, {"xpg_echo", 0}, {"posix", 0},
 };
 
 static void shell_option_set(const char *name, bool enable);
@@ -5180,6 +5184,7 @@ static SHOPT_ENTRY_T *shopt_find(const char *name) {
 
 static int builtin_shopt(size_t argc, char **argv) {
         bool set = false, unset = false, query = false, printable = false;
+        bool set_options = false;
         size_t index = 1;
 
         for (; index < argc; index++) {
@@ -5193,11 +5198,37 @@ static int builtin_shopt(size_t argc, char **argv) {
                         case 'u': unset = true; break;
                         case 'q': query = true; break;
                         case 'p': printable = true; break;
+                        case 'o': set_options = true; break;
                         default:
                                 shell_error("shopt: invalid option -%c", *o);
                                 return 2;
                         }
                 }
+        }
+        if (set_options) {
+                int status = 0;
+                if (index >= argc) {
+                        for (size_t i = 0; i < sizeof(option_names) / sizeof(option_names[0]); i++) {
+                                bool *value = option_value(option_names[i].name);
+                                bool enabled = value != NULL && *value;
+                                if (query) { if (!enabled) status = 1; }
+                                else printf("%-15s %s\n", option_names[i].name, enabled ? "on" : "off");
+                        }
+                        return status;
+                }
+                for (; index < argc; index++) {
+                        bool *value = option_value(argv[index]);
+                        if (value == NULL) {
+                                shell_error("shopt: %s: invalid option name", argv[index]);
+                                status = 1;
+                                continue;
+                        }
+                        if (set) *value = true;
+                        else if (unset) *value = false;
+                        else if (query) { if (!*value) status = 1; }
+                        else printf("%-15s %s\n", argv[index], *value ? "on" : "off");
+                }
+                return status;
         }
         if (index >= argc) {
                 for (size_t i = 0; i < sizeof(shopt_entries) / sizeof(shopt_entries[0]); i++) {
@@ -5325,6 +5356,17 @@ char *evil_expand_prompt(const char *text) {
                         p--;
                         break;
                 default:
+                        if (*p >= '0' && *p <= '7') {
+                                int value = 0, digits = 0;
+                                while (digits < 3 && *p >= '0' && *p <= '7') {
+                                        value = value * 8 + (*p - '0');
+                                        p++;
+                                        digits++;
+                                }
+                                p--;
+                                buf_putc(&decoded, (char)value);
+                                break;
+                        }
                         buf_putc(&decoded, '\\');
                         buf_putc(&decoded, *p);
                         break;

@@ -142,6 +142,9 @@ static bool needs_more_input(const char *text) {
 }
 
 static char *read_command_line(void) {
+        const char *prompt_command = shellvar_get("PROMPT_COMMAND");
+        if (prompt_command != NULL && prompt_command[0] != '\0')
+                (void)evil_shell_run_string(prompt_command);
         const char *ps1 = shellvar_get("PS1");
         if (ps1 == NULL)
                 ps1 = geteuid() == 0 ? "# " : "$ ";
