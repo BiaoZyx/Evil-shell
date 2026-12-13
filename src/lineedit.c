@@ -82,10 +82,10 @@ static void history_load(void) {
         fclose(file);
 }
 
-static void history_add(const char *line) {
-        if (line == NULL || line[0] == '\0' || !option_get(OPT_HISTORY))
-                return;
+static void history_store(const char *line) {
         history_load();
+        if (line == NULL || line[0] == '\0')
+                return;
         if (history_count > 0 && strcmp(history[history_count - 1], line) == 0)
                 return;
         if (history_count == HISTORY_MAX) {
@@ -94,6 +94,12 @@ static void history_add(const char *line) {
                 history_count--;
         }
         history[history_count++] = strdup(line);
+}
+
+static void history_add(const char *line) {
+        if (line == NULL || line[0] == '\0' || !option_get(OPT_HISTORY))
+                return;
+        history_store(line);
 
         char *path = history_file_path();
         if (path == NULL)
@@ -116,7 +122,53 @@ const char * nullable evil_history_at(size_t index) {
         return index < history_count ? history[index] : NULL;
 }
 
-void evil_history_push(const char * nonnull line) { history_add(line); }
+void evil_history_push(const char * nonnull line) { history_store(line); }
+
+void evil_history_clear(void) {
+        for (size_t i = 0; i < history_count; i++)
+                free(history[i]);
+        history_count = 0;
+}
+
+bool evil_history_delete(size_t index) {
+        if (index >= history_count)
+                return false;
+        free(history[index]);
+        memmove(history + index, history + index + 1,
+                (history_count - index - 1) * sizeof(history[0]));
+        history_count--;
+        return true;
+}
+
+void evil_history_write_file(const char * nonnull path) {
+        FILE *file = fopen(path, "w");
+        if (file == NULL)
+                return;
+        for (size_t i = 0; i < history_count; i++)
+                fprintf(file, "%s\n", history[i]);
+        fclose(file);
+}
+
+size_t evil_history_read_file(const char * nonnull path) {
+        FILE *file = fopen(path, "r");
+        if (file == NULL)
+                return 0;
+        char *line = NULL;
+        size_t cap = 0;
+        size_t count = 0;
+        ssize_t len;
+        while ((len = getline(&line, &cap, file)) != -1) {
+                if (len > 0 && line[len - 1] == '\n')
+                        line[--len] = '\0';
+                if (len > 0) {
+                        history_store(line);
+                        count++;
+                }
+        }
+        free(line);
+        fclose(file);
+        return count;
+}
 
 /* ── editable buffer ── */
 
@@ -1106,6 +1158,18 @@ char * nullable evil_readline(const char * nonnull prompt) {
                                                 else if (third == '4' || third == '8')
                                                         edit.pos = edit.len;
                                         }
+                                }
+                        }
+                        continue;
+                }
+                if (ch < 32 || ch == 127) {
+                        const char *bound = evil_binding_lookup(ch);
+                        if (bound != NULL) {
+                                raw_leave(&terminal);
+                                (void)evil_shell_run_string(bound);
+                                if (!raw_enter(&terminal)) {
+                                        edit_free(&edit);
+                                        return NULL;
                                 }
                         }
                         continue;

@@ -43,6 +43,7 @@ static void shell_error(const char *format, ...);
 static int signal_number(const char *text);
 static const char *signal_name(int number);
 static char *find_in_path(const char *name);
+static int builtin_cd(size_t argc, char **argv);
 typedef struct shell_job SHELL_JOB_T;
 static SHELL_JOB_T *job_by_spec(const char *spec);
 static void job_add_state(pid_t pid, const char *command, bool stopped);
@@ -4754,7 +4755,7 @@ static const char *const shell_builtin_names[] = {
     "wait",   "command", "type", "umask", "kill", "times", "ulimit",
     "readonly", "getopts", "jobs", "fg", "bg", "setopt", "unsetopt",
     "alias", "unalias", "hash", "fc", "builtin", "local", "declare", "typeset",
-    "shopt", "let", "source",
+    "shopt", "let", "source", "history", "pushd", "popd", "dirs", "bind",
 };
 
 static int builtin_alias(size_t argc, char **argv) {
@@ -5387,6 +5388,356 @@ char *evil_expand_prompt(const char *text) {
         }
         free(decoded.data);
         return expanded;
+}
+
+static char *history_default_file(void) {
+        const char *file = shellvar_get("HISTFILE");
+        if (file != NULL && file[0] != '\0')
+                return shell_strdup(file);
+        const char *home = shellvar_get("HOME");
+        if (home == NULL)
+                return NULL;
+        size_t len = strlen(home) + strlen("/.evil_history") + 1;
+        char *path = mem_alloc(len);
+        snprintf(path, len, "%s/.evil_history", home);
+        return path;
+}
+
+static void history_list(size_t start, size_t end) {
+        for (size_t i = start; i < end; i++) {
+                const char *line = evil_history_at(i);
+                if (line != NULL)
+                        printf("%5zu  %s\n", i + 1, line);
+        }
+}
+
+static char *history_join_args(size_t argc, char **argv, size_t index) {
+        BUF joined;
+        buf_init(&joined);
+        for (size_t i = index; i < argc; i++) {
+                if (joined.len > 0)
+                        buf_putc(&joined, ' ');
+                buf_append(&joined, argv[i]);
+        }
+        return buf_steal(&joined);
+}
+
+static int builtin_history(size_t argc, char **argv) {
+        size_t count = evil_history_count();
+
+        if (argc == 1) {
+                history_list(0, count);
+                return 0;
+        }
+        char *end = NULL;
+        long limit = strtol(argv[1], &end, 10);
+        if (end != argv[1] && *end == '\0') {
+                size_t start = limit >= (long)count || limit <= 0 ? 0 : count - (size_t)limit;
+                history_list(start, count);
+                return 0;
+        }
+
+        int status = 0;
+        for (size_t i = 1; i < argc; i++) {
+                const char *arg = argv[i];
+                if (arg[0] != '-') {
+                        shell_error("history: invalid argument: %s", arg);
+                        return 1;
+                }
+                for (const char *o = arg + 1; *o != '\0'; o++) {
+                        const char *value = NULL;
+                        if (strchr("drw", *o)) {
+                                if (o[1] != '\0') { value = o + 1; o += strlen(o) - 1; }
+                                else if (i + 1 < argc) value = argv[++i];
+                        }
+                        switch (*o) {
+                        case 'c': evil_history_clear(); break;
+                        case 'a': break; /* already appended on accept */
+                        case 'n': break;
+                        case 'd': {
+                                if (value == NULL) { shell_error("history: -d requires an argument"); status = 1; break; }
+                                long offset = strtol(value, NULL, 10);
+                                long index = offset < 0 ? (long)evil_history_count() + offset : offset - 1;
+                                if (index < 0 || !evil_history_delete((size_t)index)) {
+                                        shell_error("history: %s: history position out of range", value);
+                                        status = 1;
+                                }
+                                break;
+                        }
+                        case 'r': {
+                                char *path = value != NULL ? shell_strdup(value) : history_default_file();
+                                if (path != NULL) { (void)evil_history_read_file(path); free(path); }
+                                break;
+                        }
+                        case 'w': {
+                                char *path = value != NULL ? shell_strdup(value) : history_default_file();
+                                if (path != NULL) { evil_history_write_file(path); free(path); }
+                                break;
+                        }
+                        case 's': {
+                                char *line = history_join_args(argc, argv, i + 1);
+                                evil_history_push(line);
+                                free(line);
+                                return 0;
+                        }
+                        case 'p': {
+                                char *line = history_join_args(argc, argv, i + 1);
+                                puts(line);
+                                free(line);
+                                return 0;
+                        }
+                        default:
+                                shell_error("history: invalid option -%c", *o);
+                                return 2;
+                        }
+                }
+        }
+        return status;
+}
+
+static char *dir_stack[256];
+static size_t dir_stack_count;
+
+static void dir_stack_sync(void) {
+        char *cwd = getcwd(NULL, 0);
+        if (cwd == NULL)
+                return;
+        if (dir_stack_count == 0) {
+                dir_stack[dir_stack_count++] = cwd;
+        } else {
+                free(dir_stack[0]);
+                dir_stack[0] = cwd;
+        }
+}
+
+static void dirs_print(void) {
+        const char *home = shellvar_get("HOME");
+        size_t home_len = home == NULL ? 0 : strlen(home);
+        for (size_t i = 0; i < dir_stack_count; i++) {
+                if (i != 0)
+                        putchar(' ');
+                const char *dir = dir_stack[i];
+                if (home_len > 0 && strncmp(dir, home, home_len) == 0)
+                        printf("~%s", dir + home_len);
+                else
+                        fputs(dir, stdout);
+        }
+        putchar('\n');
+}
+
+static int builtin_dirs(size_t argc, char **argv) {
+        dir_stack_sync();
+        if (argc > 1 && strcmp(argv[1], "-c") == 0) {
+                while (dir_stack_count > 0)
+                        free(dir_stack[--dir_stack_count]);
+                dir_stack_sync();
+                return 0;
+        }
+        dirs_print();
+        return 0;
+}
+
+static int builtin_pushd(size_t argc, char **argv) {
+        dir_stack_sync();
+        if (argc > 2) {
+                shell_error("pushd: too many arguments");
+                return 1;
+        }
+        if (argc == 1) {
+                if (dir_stack_count < 2) {
+                        shell_error("pushd: no other directory");
+                        return 1;
+                }
+                char *swap = dir_stack[0];
+                dir_stack[0] = dir_stack[1];
+                dir_stack[1] = swap;
+                char *args[] = {"cd", dir_stack[0], NULL};
+                int status = builtin_cd(2, args);
+                dir_stack_sync();
+                if (status == 0)
+                        dirs_print();
+                return status;
+        }
+
+        const char *arg = argv[1];
+        if ((arg[0] == '+' || arg[0] == '-') && arg[1] >= '0' && arg[1] <= '9') {
+                long offset = strtol(arg + 1, NULL, 10);
+                if (dir_stack_count == 0) return 1;
+                size_t n = (size_t)offset % dir_stack_count;
+                if (arg[0] == '-')
+                        n = dir_stack_count - n;
+                for (size_t k = 0; k < n; k++) {
+                        char *first = dir_stack[0];
+                        memmove(dir_stack, dir_stack + 1,
+                                (dir_stack_count - 1) * sizeof(dir_stack[0]));
+                        dir_stack[dir_stack_count - 1] = first;
+                }
+                char *args[] = {"cd", dir_stack[0], NULL};
+                int status = builtin_cd(2, args);
+                dir_stack_sync();
+                if (status == 0)
+                        dirs_print();
+                return status;
+        }
+
+        char *old = dir_stack[0];
+        char *args[] = {"cd", (char *)arg, NULL};
+        int status = builtin_cd(2, args);
+        if (status != 0)
+                return status;
+        if (dir_stack_count < 256) {
+                memmove(dir_stack + 1, dir_stack, dir_stack_count * sizeof(dir_stack[0]));
+                dir_stack_count++;
+        }
+        dir_stack[0] = getcwd(NULL, 0);
+        dir_stack[1] = old;
+        dirs_print();
+        return 0;
+}
+
+static int builtin_popd(size_t argc, char **argv) {
+        dir_stack_sync();
+        if (dir_stack_count <= 1) {
+                shell_error("popd: directory stack empty");
+                return 1;
+        }
+        size_t index = 0;
+        if (argc > 1 && (argv[1][0] == '+' || argv[1][0] == '-')
+            && argv[1][1] >= '0' && argv[1][1] <= '9') {
+                long offset = strtol(argv[1] + 1, NULL, 10);
+                index = (size_t)offset % dir_stack_count;
+                if (argv[1][0] == '-')
+                        index = dir_stack_count - index;
+                if (index >= dir_stack_count)
+                        index = dir_stack_count - 1;
+        }
+        free(dir_stack[index]);
+        memmove(dir_stack + index, dir_stack + index + 1,
+                (dir_stack_count - index - 1) * sizeof(dir_stack[0]));
+        dir_stack_count--;
+        if (index == 0) {
+                char *args[] = {"cd", dir_stack[0], NULL};
+                int status = builtin_cd(2, args);
+                dir_stack_sync();
+                if (status == 0)
+                        dirs_print();
+                return status;
+        }
+        return 0;
+}
+
+typedef struct key_binding {
+        int key;
+        char *command;
+        struct key_binding *next;
+} KEY_BINDING_T;
+
+static KEY_BINDING_T *key_bindings;
+
+const char *evil_binding_lookup(int key) {
+        for (KEY_BINDING_T *binding = key_bindings; binding != NULL; binding = binding->next) {
+                if (binding->key == key)
+                        return binding->command;
+        }
+        return NULL;
+}
+
+static int parse_key_sequence(const char *text) {
+        while (*text == '"' || *text == '\'')
+                text++;
+        if (*text == '\\') {
+                text++;
+                if ((text[0] == 'C' || text[0] == 'c') && text[1] == '-') {
+                        unsigned char c = (unsigned char)text[2];
+                        if (c >= 'a' && c <= 'z')
+                                c = (unsigned char)(c - 'a' + 'A');
+                        return c & 0x1f;
+                }
+                if ((text[0] == 'M' || text[0] == 'm') && text[1] == '-')
+                        return 0x80 | (unsigned char)text[2];
+                if (text[0] == 'e')
+                        return 27;
+                if (text[0] == '\\')
+                        return '\\';
+        }
+        return (unsigned char)*text;
+}
+
+static void binding_set(int key, const char *command) {
+        for (KEY_BINDING_T *binding = key_bindings; binding != NULL; binding = binding->next) {
+                if (binding->key == key) {
+                        free(binding->command);
+                        binding->command = shell_strdup(command);
+                        return;
+                }
+        }
+        KEY_BINDING_T *binding = mem_alloc(sizeof(*binding));
+        binding->key = key;
+        binding->command = shell_strdup(command);
+        binding->next = key_bindings;
+        key_bindings = binding;
+}
+
+static void binding_remove(int key) {
+        KEY_BINDING_T **link = &key_bindings;
+        while (*link != NULL) {
+                if ((*link)->key == key) {
+                        KEY_BINDING_T *dead = *link;
+                        *link = dead->next;
+                        free(dead->command);
+                        free(dead);
+                        return;
+                }
+                link = &(*link)->next;
+        }
+}
+
+static int builtin_bind(size_t argc, char **argv) {
+        if (argc == 1) {
+                for (KEY_BINDING_T *binding = key_bindings; binding != NULL; binding = binding->next)
+                        printf("bind -x '\"\\C-%c\": %s'\n",
+                               binding->key >= 1 && binding->key <= 26 ? 'a' + binding->key - 1 : '?',
+                               binding->command);
+                return 0;
+        }
+        int status = 0;
+        for (size_t i = 1; i < argc; i++) {
+                const char *arg = argv[i];
+                if (strcmp(arg, "-x") == 0) {
+                        if (i + 1 >= argc) { shell_error("bind: -x requires an argument"); return 2; }
+                        const char *spec = argv[++i];
+                        int key = parse_key_sequence(spec);
+                        const char *colon = strchr(spec, ':');
+                        if (colon == NULL) { shell_error("bind: invalid binding: %s", spec); status = 1; continue; }
+                        const char *command = colon + 1;
+                        while (*command == ' ') command++;
+                        size_t len = strlen(command);
+                        char *copy = shell_strndup(command, len);
+                        while (len > 0 && (copy[len-1] == '\'' || copy[len-1] == '"'))
+                                copy[--len] = '\0';
+                        binding_set(key, copy);
+                        free(copy);
+                } else if (strcmp(arg, "-r") == 0) {
+                        if (i + 1 < argc)
+                                binding_remove(parse_key_sequence(argv[++i]));
+                } else if (strcmp(arg, "-f") == 0) {
+                        if (i + 1 < argc)
+                                i++; /* readline init file: accepted, ignored */
+                } else if (strcmp(arg, "-p") == 0 || strcmp(arg, "-P") == 0
+                           || strcmp(arg, "-l") == 0 || strcmp(arg, "-v") == 0
+                           || strcmp(arg, "-s") == 0 || strcmp(arg, "-S") == 0
+                           || strcmp(arg, "-V") == 0 || strcmp(arg, "-q") == 0) {
+                        /* listing/query forms: accepted */
+                } else if (strcmp(arg, "-u") == 0 || strcmp(arg, "-m") == 0) {
+                        if (i + 1 < argc) i++;
+                } else if (strncmp(arg, "set ", 4) == 0 || strchr(arg, ':') != NULL) {
+                        /* readline variable setting or macro/function binding */
+                } else {
+                        shell_error("bind: invalid option: %s", arg);
+                        status = 1;
+                }
+        }
+        return status;
 }
 
 static bool builtin_name(const char *name) {
@@ -6050,6 +6401,16 @@ static int run_builtin(char **argv, size_t argc) {
                 return builtin_hash(argc, argv);
         if (strcmp(name, "shopt") == 0)
                 return builtin_shopt(argc, argv);
+        if (strcmp(name, "history") == 0)
+                return builtin_history(argc, argv);
+        if (strcmp(name, "pushd") == 0)
+                return builtin_pushd(argc, argv);
+        if (strcmp(name, "popd") == 0)
+                return builtin_popd(argc, argv);
+        if (strcmp(name, "dirs") == 0)
+                return builtin_dirs(argc, argv);
+        if (strcmp(name, "bind") == 0)
+                return builtin_bind(argc, argv);
         if (strcmp(name, "local") == 0)
                 return builtin_declare(argc, argv, true);
         if (strcmp(name, "declare") == 0 || strcmp(name, "typeset") == 0)

@@ -19,6 +19,9 @@ bool evil_shell_exit_requested(void);
 /* Release session arena and function definitions. */
 int evil_shell_shutdown(void);
 
+/* Custom key binding set by `bind -x`; NULL when unbound. */
+const char *evil_binding_lookup(int key);
+
 /* Expand PS1/PS2 (backslash escapes and promptvars). Caller frees. */
 char *evil_expand_prompt(const char *text);
 

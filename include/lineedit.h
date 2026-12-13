@@ -12,5 +12,9 @@ char * nullable evil_readline(const char * nonnull prompt);
 size_t evil_history_count(void);
 const char * nullable evil_history_at(size_t index);
 void evil_history_push(const char * nonnull line);
+void evil_history_clear(void);
+bool evil_history_delete(size_t index);
+void evil_history_write_file(const char * nonnull path);
+size_t evil_history_read_file(const char * nonnull path);
 
 #endif /* SH_LINEEDIT_H */
