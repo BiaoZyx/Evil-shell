@@ -222,7 +222,7 @@ static bool shop_nullglob, shop_failglob, shop_dotglob, shop_nocaseglob;
 static bool shop_globstar, shop_extglob, shop_lastpipe;
 static bool shop_expand_aliases = true, shop_histappend, shop_checkwinsize;
 static bool shop_interactive_comments = true, shop_progcomp = true;
-static bool shop_sourcepath = true, shop_histexpand, shop_cmdhist = true;
+static bool shop_sourcepath = true, shop_histexpand = true, shop_cmdhist = true;
 static bool shop_promptvars = true, shop_promptescape = true;
 static bool shop_autocd, shop_cdspell;
 static bool expansion_failed;

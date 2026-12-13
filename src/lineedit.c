@@ -1123,6 +1123,278 @@ static bool vi_command_key(EDIT * edit,
         return true;
 }
 
+/* ── history expansion ── */
+
+typedef struct {
+        char *data;
+        size_t len;
+        size_t cap;
+} LBUF;
+
+static void lbuf_init(LBUF *buffer) {
+        buffer->cap = 64;
+        buffer->len = 0;
+        buffer->data = malloc(buffer->cap);
+        if (buffer->data == NULL) abort();
+        buffer->data[0] = '\0';
+}
+
+static void lbuf_reserve(LBUF *buffer, size_t extra) {
+        size_t needed = buffer->len + extra + 1;
+        if (needed <= buffer->cap) return;
+        while (buffer->cap < needed) buffer->cap *= 2;
+        buffer->data = realloc(buffer->data, buffer->cap);
+        if (buffer->data == NULL) abort();
+}
+
+static void lbuf_append_n(LBUF *buffer, const char *text, size_t len) {
+        lbuf_reserve(buffer, len);
+        memcpy(buffer->data + buffer->len, text, len);
+        buffer->len += len;
+        buffer->data[buffer->len] = '\0';
+}
+
+static void lbuf_append(LBUF *buffer, const char *text) { lbuf_append_n(buffer, text, strlen(text)); }
+static void lbuf_putc(LBUF *buffer, char ch) { lbuf_append_n(buffer, &ch, 1); }
+
+static char *lbuf_steal(LBUF *buffer) {
+        char *result = buffer->data;
+        buffer->data = NULL;
+        buffer->len = buffer->cap = 0;
+        return result;
+}
+
+typedef struct {
+        char **items;
+        size_t len;
+        size_t cap;
+} LWORDS;
+
+static void lwords_push(LWORDS *words, char *item) {
+        if (words->len + 1 >= words->cap) {
+                words->cap = words->cap == 0 ? 8 : words->cap * 2;
+                words->items = realloc(words->items, words->cap * sizeof(*words->items));
+                if (words->items == NULL) abort();
+        }
+        words->items[words->len++] = item;
+        words->items[words->len] = NULL;
+}
+
+static void lwords_free(LWORDS *words) {
+        for (size_t i = 0; i < words->len; i++) free(words->items[i]);
+        free(words->items);
+        words->items = NULL;
+        words->len = words->cap = 0;
+}
+
+
+static const char *history_last(void) {
+        history_load();
+        return history_count == 0 ? NULL : history[history_count - 1];
+}
+
+static LWORDS history_words(const char *line) {
+        LWORDS words = {0};
+        if (line == NULL)
+                return words;
+        const char *p = line;
+        while (*p != '\0') {
+                while (*p == ' ' || *p == '\t')
+                        p++;
+                if (*p == '\0')
+                        break;
+                const char *start = p;
+                while (*p != '\0' && *p != ' ' && *p != '\t')
+                        p++;
+                char *word = strndup(start, (size_t)(p - start));
+                if (word != NULL)
+                        lwords_push(&words, word);
+        }
+        return words;
+}
+
+static const char *history_find_prefix(const char *prefix, size_t len) {
+        history_load();
+        for (size_t i = history_count; i-- > 0;) {
+                if (strncmp(history[i], prefix, len) == 0)
+                        return history[i];
+        }
+        return NULL;
+}
+
+static const char *history_find_substring(const char *needle) {
+        history_load();
+        for (size_t i = history_count; i-- > 0;) {
+                if (strstr(history[i], needle) != NULL)
+                        return history[i];
+        }
+        return NULL;
+}
+
+static char *history_modifiers(const char *entry, const char *mods) {
+        char *result = strdup(entry);
+
+        while (*mods == ':') {
+                mods++;
+                if (*mods == 's' && mods[1] != '\0') {
+                        char delimiter = mods[1];
+                        const char *old_start = mods + 2;
+                        const char *old_end = strchr(old_start, delimiter);
+                        if (old_end == NULL)
+                                break;
+                        const char *new_start = old_end + 1;
+                        const char *new_end = strchr(new_start, delimiter);
+                        if (new_end == NULL)
+                                break;
+                        char *old = strndup(old_start, (size_t)(old_end - old_start));
+                        char *replacement = strndup(new_start, (size_t)(new_end - new_start));
+                        char *found = old == NULL ? NULL : strstr(result, old);
+                        if (found != NULL && replacement != NULL) {
+                                LBUF next;
+                                lbuf_init(&next);
+                                lbuf_append_n(&next, result, (size_t)(found - result));
+                                lbuf_append(&next, replacement);
+                                lbuf_append(&next, found + strlen(old));
+                                free(result);
+                                result = lbuf_steal(&next);
+                        }
+                        free(old);
+                        free(replacement);
+                        mods = new_end + 1;
+                } else if (*mods == 'h' || *mods == 't' || *mods == 'r' || *mods == 'e') {
+                        char modifier = *mods++;
+                        char *slash = strrchr(result, '/');
+                        if (modifier == 'h') {
+                                if (slash != NULL) *slash = '\0';
+                        } else if (modifier == 't') {
+                                if (slash != NULL) {
+                                        char *base = strdup(slash + 1);
+                                        free(result);
+                                        result = base;
+                                }
+                        } else {
+                                char *dot = strrchr(slash == NULL ? result : slash + 1, '.');
+                                if (dot != NULL) {
+                                        if (modifier == 'r') *dot = '\0';
+                                        else { char *base = strdup(dot + 1); free(result); result = base; }
+                                }
+                        }
+                } else if (*mods == 'p' || *mods == 'q' || *mods == 'x') {
+                        mods++;
+                } else {
+                        break;
+                }
+        }
+        return result;
+}
+
+/* Returns a malloc'ed expanded line, or NULL on "event not found". */
+static char *history_expand_text(const char *line) {
+        LBUF out;
+        bool single_quote = false;
+
+        history_load();
+        if (line[0] == '^') {
+                const char *second = strchr(line + 1, '^');
+                if (second != NULL) {
+                        const char *third = strchr(second + 1, '^');
+                        const char *last = history_last();
+                        if (last != NULL) {
+                                char *old = strndup(line + 1, (size_t)(second - line - 1));
+                                const char *new_end = third == NULL ? second + strlen(second) : third;
+                                char *replacement = strndup(second + 1, (size_t)(new_end - second - 1));
+                                const char *found = old == NULL ? NULL : strstr(last, old);
+                                if (found != NULL && replacement != NULL) {
+                                        LBUF result;
+                                        lbuf_init(&result);
+                                        lbuf_append_n(&result, last, (size_t)(found - last));
+                                        lbuf_append(&result, replacement);
+                                        lbuf_append(&result, found + strlen(old));
+                                        if (third != NULL && third[1] != '\0') {
+                                                lbuf_putc(&result, ' ');
+                                                lbuf_append(&result, third + 1);
+                                        }
+                                        free(old);
+                                        free(replacement);
+                                        return lbuf_steal(&result);
+                                }
+                                free(old);
+                                free(replacement);
+                        }
+                }
+        }
+        lbuf_init(&out);
+        for (const char *p = line; *p != '\0';) {
+                if (*p == '\\' && p[1] != '\0') {
+                        if (p[1] == '!' || p[1] == '\\') { lbuf_putc(&out, p[1]); p += 2; continue; }
+                        lbuf_putc(&out, *p++);
+                        continue;
+                }
+                if (*p == '\'') { single_quote = !single_quote; lbuf_putc(&out, *p++); continue; }
+                if (*p != '!' || single_quote) { lbuf_putc(&out, *p++); continue; }
+                p++;
+                if (*p == '\0') { lbuf_putc(&out, '!'); break; }
+                if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '=') { lbuf_putc(&out, '!'); continue; }
+
+                const char *entry = NULL;
+                char *temporary = NULL;
+                char designator = *p;
+                if (designator == '!') { entry = history_last(); p++; }
+                else if (designator == '$' || designator == '*' || designator == '^') {
+                        LWORDS words = history_words(history_last());
+                        if (designator == '$' && words.len > 0) temporary = strdup(words.items[words.len - 1]);
+                        else if (designator == '$') temporary = strdup("");
+                        else {
+                                LBUF joined; lbuf_init(&joined);
+                                for (size_t i = 1; i < words.len; i++) {
+                                        if (i > 1) lbuf_putc(&joined, ' ');
+                                        lbuf_append(&joined, words.items[i]);
+                                }
+                                temporary = lbuf_steal(&joined);
+                        }
+                        lwords_free(&words);
+                        entry = temporary; p++;
+                } else if (designator == '-' && p[1] >= '0' && p[1] <= '9') {
+                        char *end = NULL; long back = strtol(p + 1, &end, 10); p = end;
+                        long index = (long)history_count - back;
+                        if (index >= 0 && index < (long)history_count) entry = history[index];
+                } else if (designator >= '0' && designator <= '9') {
+                        char *end = NULL; long number = strtol(p, &end, 10); p = end;
+                        if (number >= 1 && number <= (long)history_count) entry = history[number - 1];
+                } else if (designator == '?') {
+                        const char *end = strchr(p + 1, '?');
+                        if (end != NULL) {
+                                char *needle = strndup(p + 1, (size_t)(end - p - 1));
+                                entry = history_find_substring(needle);
+                                free(needle); p = end + 1;
+                        } else p++;
+                } else {
+                        const char *start = p;
+                        while (*p != '\0' && (*p == '_' || (*p >= 'a' && *p <= 'z')
+                                              || (*p >= 'A' && *p <= 'Z')
+                                              || (*p >= '0' && *p <= '9') || *p == '.'))
+                                p++;
+                        if (p > start) entry = history_find_prefix(start, (size_t)(p - start));
+                }
+                if (entry == NULL) { free(temporary); free(out.data); return NULL; }
+                char *modified = *p == ':' ? history_modifiers(entry, p) : strdup(entry);
+                if (*p == ':') {
+                        while (*p == ':' && p[1] != '\0') {
+                                char kind = p[1];
+                                if (kind == 's' && p[2] != '\0') {
+                                        char delimiter = p[2];
+                                        const char *q = p + 3; int seen = 0;
+                                        while (*q != '\0') { if (*q == delimiter && ++seen == 2) { q++; break; } q++; }
+                                        p = q;
+                                } else p += 2;
+                        }
+                }
+                lbuf_append(&out, modified);
+                free(modified); free(temporary);
+        }
+        return lbuf_steal(&out);
+}
+
 /* ── main readline loop ── */
 
 static char * fallback_readline(const char * prompt) {
@@ -1184,17 +1456,26 @@ char * nullable evil_readline(const char * nonnull prompt) {
                 }
                 if (ch == '\r' || ch == '\n') {
                         edit.pos = edit.len;
-                        render(prompt,
-                               &edit,
-                               NULL,
-                               false,
-                               0,
-                               false,
-                               NULL); /* drop suggestion + mode */
+                        char * line = strdup(edit.data);
+                        if (evil_shell_is_interactive() && evil_shopt_get("histexpand")) {
+                                char * expanded = history_expand_text(line);
+                                if (expanded == NULL) {
+                                        fflush(stdout);
+                                        raw_leave(&terminal);
+                                        vi_state_free(&vi_state);
+                                        edit_free(&edit);
+                                        free(line);
+                                        return strdup("");
+                                }
+                                free(line);
+                                line = expanded;
+                                edit_set(&edit, line);
+                                edit.pos = edit.len;
+                        }
+                        render(prompt, &edit, NULL, false, 0, false, NULL);
                         putchar('\n');
                         fflush(stdout);
                         raw_leave(&terminal);
-                        char * line = strdup(edit.data);
                         history_add(line);
                         vi_state_free(&vi_state);
                         edit_free(&edit);
