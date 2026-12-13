@@ -7532,6 +7532,72 @@ char * evil_expand_prompt(const char * text) {
                         buf_append(&decoded, buffer);
                         break;
                 }
+                case '?': {
+                        char number[16];
+                        snprintf(number, sizeof(number), "%d", last_status);
+                        buf_append(&decoded, number);
+                        break;
+                }
+                case '!': {
+                        char number[32];
+                        snprintf(number, sizeof(number), "%zu", evil_history_count());
+                        buf_append(&decoded, number);
+                        break;
+                }
+                case '#': {
+                        char number[32];
+                        snprintf(number, sizeof(number), "%zu", evil_history_count() + 1);
+                        buf_append(&decoded, number);
+                        break;
+                }
+                case 'j': {
+                        size_t jobs = 0;
+                        for (SHELL_JOB_T *job = shell_jobs; job != NULL; job = job->next) jobs++;
+                        char number[16];
+                        snprintf(number, sizeof(number), "%zu", jobs);
+                        buf_append(&decoded, number);
+                        break;
+                }
+                case 'l': {
+                        char *terminal = ttyname(STDIN_FILENO);
+                        if (terminal == NULL) {
+                                buf_append(&decoded, "unknown");
+                        } else {
+                                const char *base = strrchr(terminal, '/');
+                                buf_append(&decoded, base == NULL ? terminal : base + 1);
+                        }
+                        break;
+                }
+                case 'a': buf_putc(&decoded, 7); break;
+                case 'A': case 'T': case '@': {
+                        time_t now = time(NULL);
+                        struct tm local;
+                        char buffer[16];
+                        localtime_r(&now, &local);
+                        const char *fmt = *p == 'A' ? "%H:%M" : *p == 'T' ? "%H:%M:%S" : "%I:%M %p";
+                        strftime(buffer, sizeof(buffer), fmt, &local);
+                        buf_append(&decoded, buffer);
+                        break;
+                }
+                case 'D': {
+                        if (p[1] == '{') {
+                                const char *end = strchr(p + 2, '}');
+                                if (end != NULL) {
+                                        char *fmt = shell_strndup(p + 2, (size_t)(end - (p + 2)));
+                                        time_t now = time(NULL);
+                                        struct tm local;
+                                        char buffer[256];
+                                        localtime_r(&now, &local);
+                                        strftime(buffer, sizeof(buffer), fmt, &local);
+                                        buf_append(&decoded, buffer);
+                                        free(fmt);
+                                        p = end;
+                                        break;
+                                }
+                        }
+                        buf_append(&decoded, "\\D");
+                        break;
+                }
                 case 'd': {
                         time_t now = time(NULL);
                         struct tm local;
