@@ -3838,8 +3838,12 @@ static int builtin_printf(size_t argc, char **argv) {
 }
 
 static int builtin_dot(size_t argc, char **argv) {
-        if (argc < 2) {
+        if (argc < 2 || argv[1][0] == '\0') {
                 shell_error(".: filename argument required");
+                if (!shell_interactive) {
+                        shell_exit_requested = true;
+                        shell_exit_status = 2;
+                }
                 return 2;
         }
 
@@ -3857,7 +3861,9 @@ static int builtin_dot(size_t argc, char **argv) {
                                 buf_putc(&candidate, '/');
                         }
                         buf_append(&candidate, argv[1]);
-                        if (access(candidate.data, R_OK) == 0) {
+                        struct stat info;
+                        if (stat(candidate.data, &info) == 0 && S_ISREG(info.st_mode)
+                            && access(candidate.data, R_OK) == 0) {
                                 found = buf_steal(&candidate);
                                 break;
                         }

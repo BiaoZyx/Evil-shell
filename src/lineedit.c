@@ -532,7 +532,7 @@ static void complete_path(const char *prefix, CANDIDATES *candidates) {
         size_t base_len = strlen(base);
         struct dirent *entry;
         while ((entry = readdir(directory)) != NULL) {
-                if (entry->d_name[0] == '.' && base[0] != '.')
+                if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
                         continue;
                 if (strncmp(entry->d_name, base, base_len) != 0)
                         continue;
