@@ -5182,6 +5182,10 @@ static int builtin_exec(size_t argc, char ** argv) {
 
 static int builtin_wait(size_t argc, char ** argv) {
         int status = 0;
+        if (argc > 1 && strcmp(argv[1], "-f") == 0) {
+                argc--;
+                argv++;
+        }
         if (argc > 1 && strcmp(argv[1], "-n") == 0) {
                 int wait_status;
                 pid_t result;
@@ -7924,6 +7928,8 @@ static int builtin_mapfile(size_t argc, char ** argv) {
         int fd               = STDIN_FILENO;
         bool strip_newline   = false;
         bool explicit_origin = false;
+        const char *callback = NULL;
+        long quantum         = 5000;
         size_t index         = 1;
         const char * name    = "MAPFILE";
 
@@ -7968,8 +7974,11 @@ static int builtin_mapfile(size_t argc, char ** argv) {
                                 fd = (int)strtol(value, NULL, 10);
                                 break;
                         case 'C':
+                                callback = value;
+                                break;
                         case 'c':
-                                break; /* callback/quantum: accepted */
+                                quantum = strtol(value, NULL, 10);
+                                break;
                         default:
                                 shell_error("mapfile: invalid option -%c",
                                             option);
@@ -8015,6 +8024,21 @@ static int builtin_mapfile(size_t argc, char ** argv) {
                 snprintf(key, sizeof(key), "%zu", at++);
                 (void)shellvar_array_set(name, key, line);
                 assigned++;
+                if (callback != NULL && quantum > 0 && assigned % quantum == 0) {
+                        BUF call;
+                        buf_init(&call);
+                        buf_append(&call, callback);
+                        buf_putc(&call, ' ');
+                        char number[32];
+                        snprintf(number, sizeof(number), "%zu", at);
+                        buf_append(&call, number);
+                        buf_putc(&call, ' ');
+                        char *quoted = shell_quote_string(line);
+                        buf_append(&call, quoted);
+                        free(quoted);
+                        (void)evil_shell_run_string(call.data);
+                        free(call.data);
+                }
         }
         free(line);
         fclose(stream);
