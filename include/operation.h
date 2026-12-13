@@ -38,7 +38,7 @@ typedef enum var_subop {
         V_SUBSTR,
         V_ARRAY,
         V_ARRAY_LEN,
-        V_ARRAY_KEYS,
+        V_ARRAY_KEYS, V_TRANSFORM,
 } VAR_SUBOP;
 
 typedef enum {
@@ -47,6 +47,7 @@ typedef enum {
         WE_F_PARAM_COLON  = 0x04,
         WE_F_PARAM_LONG   = 0x08,
         WE_F_ARRAY_APPEND = 0x10,
+        WE_F_CASE_UPPER = 0x20,
 } WE_FLAGS;
 
 typedef enum cmd_type {

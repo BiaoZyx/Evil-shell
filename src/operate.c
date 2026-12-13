@@ -1356,6 +1356,29 @@ static char * make_procsub(COMMAND_T * cmd, bool input) {
         return shell_strdup(path);
 }
 
+static char * shell_quote_string(const char * text) {
+        bool safe = text[0] != '\0';
+        for (const char * p = text; *p != '\0'; p++) {
+                if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')
+                      || (*p >= '0' && *p <= '9') || *p == '_' || *p == '.'
+                      || *p == '/' || *p == '-' || *p == ':'))
+                        safe = false;
+        }
+        if (safe)
+                return shell_strdup(text);
+        BUF out;
+        buf_init(&out);
+        buf_putc(&out, '\'');
+        for (const char * p = text; *p != '\0'; p++) {
+                if (*p == '\'')
+                        buf_append(&out, "'\\''");
+                else
+                        buf_putc(&out, *p);
+        }
+        buf_putc(&out, '\'');
+        return buf_steal(&out);
+}
+
 static char * render_word(const WORD_T * word) {
         BUF out;
 
@@ -1465,6 +1488,32 @@ static char * render_word(const WORD_T * word) {
                                                sizeof(indirect_scratch));
                                 if (target != NULL) append_var(&out, target);
                                 free(inner);
+                                break;
+                        }
+                        case V_CASE: {
+                                if (value == NULL)
+                                        break;
+                                bool all = (element->flags & (WE_FLAGS)WE_F_PARAM_LONG) != 0;
+                                bool upper = (element->flags & (WE_FLAGS)WE_F_CASE_UPPER) != 0;
+                                char * result = shell_strdup(value);
+                                for (size_t i = 0; result[i] != '\0'; i++) {
+                                        if (i == 0 || all)
+                                                result[i] = upper ? (char)toupper((unsigned char)result[i])
+                                                                 : (char)tolower((unsigned char)result[i]);
+                                }
+                                buf_append(&out, result);
+                                free(result);
+                                break;
+                        }
+                        case V_TRANSFORM: {
+                                char * operand = render_word_list(element->data.var_word.words);
+                                char letter = operand == NULL || operand[0] == '\0' ? 'Q' : operand[0];
+                                char * result = letter == 'Q'
+                                                    ? shell_quote_string(value == NULL ? "" : value)
+                                                    : shell_strdup(value == NULL ? "" : value);
+                                buf_append(&out, result);
+                                free(result);
+                                free(operand);
                                 break;
                         }
                         case V_ARRAY_KEYS: {
@@ -2473,6 +2522,14 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                                                 keep_empty = true;
                                         }
                                 }
+                        } else if (element->sub_op == V_TRANSFORM) {
+                                WE_T single = *element;
+                                single.next = NULL;
+                                WORD_T whole = {.elements = &single, .flags = 0};
+                                char * value = render_word(&whole);
+                                buf_append(&current, value);
+                                pattern_append(&pattern, value, true);
+                                free(value);
                         } else if (element->sub_op == V_INDIRECT) {
                                 char * inner =
                                     render_word(&element->data.var_simple.name);
@@ -2618,7 +2675,7 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                                    element->sub_op == V_PREFIX ||
                                    element->sub_op == V_SUFFIX ||
                                    element->sub_op == V_PATSUBST ||
-                                   element->sub_op == V_SUBSTR) {
+                                   element->sub_op == V_SUBSTR || element->sub_op == V_CASE) {
                                 WE_T single  = *element;
                                 single.next  = NULL;
                                 WORD_T whole = {.elements = &single,
