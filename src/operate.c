@@ -2727,6 +2727,132 @@ static void collect_entries(const char *prefix, ARGV *out, bool directories_only
         closedir(dir);
 }
 
+static char * ascii_lower_copy(const char * text) {
+        char * copy = shell_strdup(text);
+        for (char * p = copy; *p != '\0'; p++) {
+                if (*p >= 'A' && *p <= 'Z')
+                        *p = (char)(*p - 'A' + 'a');
+        }
+        return copy;
+}
+
+static void regex_escape_char(BUF * out, char c) {
+        if (strchr(".[]\\\\(){}*+?^$|", c) != NULL)
+                buf_putc(out, '\\');
+        buf_putc(out, c);
+}
+
+static bool extglob_translate(const char * pat, size_t len, BUF * out, bool in_group) {
+        for (size_t i = 0; i < len;) {
+                char c = pat[i];
+                if (c == '\\' && i + 1 < len) {
+                        regex_escape_char(out, pat[i + 1]);
+                        i += 2;
+                        continue;
+                }
+                if (c == '*') { buf_append(out, ".*"); i++; continue; }
+                if (c == '?') { buf_putc(out, '.'); i++; continue; }
+                if (c == '[') {
+                        size_t j = i + 1;
+                        if (j < len && (pat[j] == '!' || pat[j] == '^')) j++;
+                        if (j < len && pat[j] == ']') j++;
+                        while (j < len && pat[j] != ']') j++;
+                        if (j < len) {
+                                buf_putc(out, '[');
+                                size_t k = i + 1;
+                                if (pat[k] == '!') { buf_putc(out, '^'); k++; }
+                                buf_append_n(out, pat + k, j - k + 1);
+                                i = j + 1;
+                                continue;
+                        }
+                        regex_escape_char(out, '[');
+                        i++;
+                        continue;
+                }
+                if ((c == '@' || c == '?' || c == '*' || c == '+' || c == '!')
+                    && i + 1 < len && pat[i + 1] == '(') {
+                        int depth = 1;
+                        size_t j = i + 2;
+                        while (j < len && depth > 0) {
+                                if (pat[j] == '\\' && j + 1 < len) { j += 2; continue; }
+                                if (pat[j] == '(') depth++;
+                                else if (pat[j] == ')') depth--;
+                                j++;
+                        }
+                        if (depth != 0 || c == '!')
+                                return false;
+                        buf_putc(out, '(');
+                        if (!extglob_translate(pat + i + 2, (j - 1) - (i + 2), out, true))
+                                return false;
+                        buf_putc(out, ')');
+                        if (c == '?') buf_putc(out, '?');
+                        else if (c == '*') buf_putc(out, '*');
+                        else if (c == '+') buf_putc(out, '+');
+                        i = j;
+                        continue;
+                }
+                if (c == '|') {
+                        if (in_group) buf_putc(out, '|');
+                        else regex_escape_char(out, '|');
+                        i++;
+                        continue;
+                }
+                regex_escape_char(out, c);
+                i++;
+        }
+        return true;
+}
+
+static bool extglob_match_inner(const char * pattern, size_t len, const char * text) {
+        BUF regex;
+        bool ok;
+        buf_init(&regex);
+        buf_putc(&regex, '^');
+        ok = extglob_translate(pattern, len, &regex, false);
+        buf_putc(&regex, '$');
+        bool matched = false;
+        if (!ok) {
+                matched = fnmatch(pattern, text, 0) == 0;
+        } else {
+                regex_t compiled;
+                if (regcomp(&compiled, regex.data, REG_EXTENDED) == 0) {
+                        matched = regexec(&compiled, text, 0, NULL, 0) == 0;
+                        regfree(&compiled);
+                }
+        }
+        free(regex.data);
+        return matched;
+}
+
+static bool extglob_match(const char * pattern, const char * text, bool casefold) {
+        char * pat = casefold ? ascii_lower_copy(pattern) : shell_strdup(pattern);
+        char * txt = casefold ? ascii_lower_copy(text) : shell_strdup(text);
+        size_t len = strlen(pat);
+        bool result;
+
+        if (len >= 3 && pat[0] == '!' && pat[1] == '(') {
+                int depth = 0;
+                size_t close = SIZE_MAX;
+                for (size_t i = 1; i < len; i++) {
+                        if (pat[i] == '(') depth++;
+                        else if (pat[i] == ')') {
+                                depth--;
+                                if (depth == 0) { close = i; break; }
+                        }
+                }
+                if (close == len - 1) {
+                        result = !extglob_match_inner(pat + 2, close - 2, txt);
+                        free(pat);
+                        free(txt);
+                        return result;
+                }
+        }
+        result = extglob_match_inner(pat, len, txt);
+        free(pat);
+        free(txt);
+        return result;
+}
+
 static void glob_extended(const char *pattern, ARGV *out) {
         ARGV current = {0};
         bool absolute = pattern[0] == '/';
@@ -2792,7 +2918,18 @@ static void glob_extended(const char *pattern, ARGV *out) {
                                                 if (!shop_dotglob)
                                                         flags |= FNM_PERIOD;
 #endif
-                                                if (fnmatch(part, entry->d_name, flags) == 0)
+                                                bool name_matches;
+                                                if (shop_extglob)
+                                                        name_matches = extglob_match(
+                                                            part, entry->d_name, shop_nocaseglob);
+                                                else
+                                                        name_matches =
+                                                            fnmatch(part, entry->d_name, flags) == 0;
+                                                if (shop_extglob && !shop_dotglob
+                                                    && entry->d_name[0] == '.'
+                                                    && part[0] != '.')
+                                                        name_matches = false;
+                                                if (name_matches)
                                                         path_join(&next, prefix, entry->d_name);
                                         }
                                         closedir(dir);
@@ -3228,7 +3365,7 @@ static void expand_word_argv(const WORD_T * word, ARGV * argv) {
                                        ? owned_pattern
                                        : fields.values[i];
                 if (!opt_noglob && pat != NULL && pattern_has_meta(pat)) {
-                        if (shop_nocaseglob || shop_globstar) {
+                        if (shop_nocaseglob || shop_globstar || shop_extglob) {
                                 ARGV matched = {0};
                                 glob_extended(pat, &matched);
                                 if (matched.len > 0) {
@@ -9366,10 +9503,13 @@ static int run_case(COMMAND_T * command) {
                              pattern = pattern->next) {
                                 char * pattern_text =
                                     render_word(&pattern->word);
-                                bool match =
-                                    (pattern->word.flags & WE_F_QUOTED) != 0
-                                        ? strcmp(pattern_text, value) == 0
-                                        : fnmatch(pattern_text, value, 0) == 0;
+                                bool match;
+                                if ((pattern->word.flags & WE_F_QUOTED) != 0)
+                                        match = strcmp(pattern_text, value) == 0;
+                                else if (shop_extglob)
+                                        match = extglob_match(pattern_text, value, false);
+                                else
+                                        match = fnmatch(pattern_text, value, 0) == 0;
                                 free(pattern_text);
                                 if (match) {
                                         matched = true;
@@ -9691,7 +9831,9 @@ static bool cond_eval_binary(const COND_TOKEN_T * left,
 #ifdef FNM_EXTMATCH
                 if (shop_extglob) flags |= FNM_EXTMATCH;
 #endif
-                bool equal = fnmatch(right->pattern, left->text, flags) == 0;
+                bool equal = shop_extglob
+                                 ? extglob_match(right->pattern, left->text, false)
+                                 : fnmatch(right->pattern, left->text, flags) == 0;
                 return o[0] == '!' ? !equal : equal;
         }
         if (strcmp(o, "=~") == 0) {

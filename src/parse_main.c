@@ -342,6 +342,12 @@ static void scan_word_raw(INPUT * nonnull in) {
                                 in->cursor += 2;
                                 continue;
                         }
+                        if (c == '(' && evil_shopt_get("extglob")
+                            && in->cursor > in->source
+                            && strchr("@?*+!", in->cursor[-1]) != NULL) {
+                                scan_paren_group_raw(in);
+                                continue;
+                        }
                         if ((c == '<' || c == '>') &&
                             in->cursor + 1 < in->end && in->cursor[1] == '(') {
                                 in->cursor++; /* < or > */

@@ -267,7 +267,12 @@ static WORD_T * nullable parse_word_mode(INPUT * nonnull in,
                                    in->cursor + 1 < in->end &&
                                    in->cursor[1] == '(';
                 if (!in_quote) {
-                        if (!process_sub && mode == WORD_NORMAL && is_sep(c))
+                        bool extglob_group =
+                            c == '(' && evil_shopt_get("extglob")
+                            && in->cursor > in->source
+                            && strchr("@?*+!", in->cursor[-1]) != NULL;
+                        if (!process_sub && !extglob_group && mode == WORD_NORMAL
+                            && is_sep(c))
                                 break;
                         if ((mode == WORD_PARAM || mode == WORD_PARAM_DQ) &&
                             (c == ' ' || c == '\t' || c == '\n'))
@@ -299,6 +304,28 @@ static WORD_T * nullable parse_word_mode(INPUT * nonnull in,
                         continue;
                 }
 
+                if (!in_quote && !heredoc && mode == WORD_NORMAL && c == '('
+                    && in->cursor > in->source && strchr("@?*+!", in->cursor[-1]) != NULL
+                    && evil_shopt_get("extglob")) {
+                        const char *start = in->cursor;
+                        int depth = 0;
+                        while (in->cursor < in->end) {
+                                if (*in->cursor == '(') depth++;
+                                else if (*in->cursor == ')') {
+                                        depth--;
+                                        in->cursor++;
+                                        if (depth == 0) break;
+                                        continue;
+                                }
+                                in->cursor++;
+                        }
+                        WE_T *literal = we_literal(st, start, (size_t)(in->cursor - start));
+                        we_append(tail, literal);
+                        tail = &literal->next;
+                        word_start = false;
+                        tilde_prefix = false;
+                        continue;
+                }
                 WE_T * we         = NULL;
                 bool force_quoted = false;
 

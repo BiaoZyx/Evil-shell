@@ -105,4 +105,6 @@ WORD_T * nullable parse_word(INPUT * nonnull in,
 bool parse_error_pending(void);
 void parse_error_clear(void);
 
+bool evil_shopt_get(const char *name); /* implemented by the executor */
+
 #endif /* SH_PARSE_MAIN_H */
